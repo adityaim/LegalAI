@@ -1,7 +1,7 @@
-﻿# Legal AI â€” Multimodal Legal Assistant System
+# Legal AI - Multimodal Legal Assistant System
 
-> **Full document-ingestion + retrieval pipeline** for Indian legal proceedings.  
-> Built from the system design document (`Multimodal_Legal_Assistant_System_Design.docx`).  
+> **Full document-ingestion + retrieval pipeline** for Indian legal proceedings.
+> Built from the system design document (`Multimodal_Legal_Assistant_System_Design.docx`).
 >
 > See **[WALKTHROUGH.md](WALKTHROUGH.md)** for deep-dive architecture, schemas, and design decisions per module.
 
@@ -11,34 +11,35 @@
 
 | Module | Description | Status | Tests | API |
 |--------|-------------|:------:|:-----:|-----|
-| 1 â€” OCR | PDF & image â†’ structured text | âœ… Complete | 78 | `POST /api/v1/ocr/process` |
-| 2 â€” HTR | Handwriting region detection & recognition | âœ… Complete | 89 | `POST /api/v1/htr/process` |
-| 3 â€” ASR | Audio / voice â†’ transcript | âœ… Complete | 122 | `POST /api/v1/asr/process` |
-| 4 â€” Text Fusion | Merge OCR + HTR + ASR â†’ tagged context doc | âœ… Complete | 87 | `POST /api/v1/fusion/fuse` |
-| 5 â€” RAG | Chunk -> embed -> store -> retrieve legal context | âœ… Complete | 73 | `POST /api/v1/rag/query` |
-| 6 â€” LLM Legal Reasoning | Grounded legal QA with citation extraction | âœ… Complete | 68 | `POST /api/v1/llm/reason` |
-| 7 â€” Response Generation | Format LegalAnswer â†’ Markdown / Plain / HTML | âœ… Complete | 51 | `POST /api/v1/response/format` |
+| 1 - OCR | PDF & image -> structured text | Complete | 78 | `POST /api/v1/ocr/process` |
+| 2 - HTR | Handwriting region detection & recognition | Complete | 89 | `POST /api/v1/htr/process` |
+| 3 - ASR | Audio / voice -> transcript | Complete | 122 | `POST /api/v1/asr/process` |
+| 4 - Text Fusion | Merge OCR + HTR + ASR -> tagged context doc | Complete | 87 | `POST /api/v1/fusion/fuse` |
+| 5 - RAG | Chunk -> embed -> store -> retrieve legal context | Complete | 73 | `POST /api/v1/rag/query` |
+| 6 - LLM Legal Reasoning | Grounded legal QA with citation extraction | Complete | 68 | `POST /api/v1/llm/reason` |
+| 7 - Response Generation | Format LegalAnswer -> Markdown / Plain / HTML | Complete | 51 | `POST /api/v1/response/format` |
 
-**Combined: 568 / 568 tests passing Â· 0 failures Â· Modules 1â€“7 complete**
+**Combined: 568 / 568 tests passing · 0 failures · Modules 1-7 complete**
 
 ---
 
 ## System Architecture
 
 ```
-PDF / Image  â”€â”€â–º  [Module 1: OCR]  â”€â”€â–º  OCRResult
-Handwriting  â”€â”€â–º  [Module 2: HTR]  â”€â”€â–º  HTRResult   â”€â”€â–º  [Module 4: Fusion]  â”€â”€â–º  FusedDocument
-Audio        â”€â”€â–º  [Module 3: ASR]  â”€â”€â–º  ASRResult              |
-Typed Query  â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”˜
+PDF / Image  -->  [Module 1: OCR]  -->  OCRResult
+Handwriting  -->  [Module 2: HTR]  -->  HTRResult   -->  [Module 4: Fusion]  -->  FusedDocument
+Audio        -->  [Module 3: ASR]  -->  ASRResult              |
+Typed Query  -------------------------------------------------------+
                                                                  |
-                                                  [Module 5: RAG]
-                                                  â”œâ”€â”€ Chunker (sentence-aware, 512-token windows)
-                                                  â”œâ”€â”€ Embedder (sentence-transformers / Gemini)
-                                                  â”œâ”€â”€ Vector Store (ChromaDB, FAISS, or mock)
-                                                  â””â”€â”€ Retriever (cosine similarity + MMR reranking)
+                                              [Module 5: RAG]
+                                              - Chunker (sentence-aware, 512-token windows)
+                                              - Embedder (sentence-transformers / Gemini)
+                                              - Vector Store (ChromaDB, FAISS, or mock)
+                                              - Retriever (cosine similarity + MMR reranking)
                                                                  |
-                                                  [Module 6: LLM]
-                                                  [Module 7: Response]
+                                              [Module 6: LLM Legal Reasoning]
+                                                                 |
+                                              [Module 7: Response Generation]
 ```
 
 ---
@@ -63,6 +64,8 @@ python -m scripts.verify_htr    --demo
 python -m scripts.verify_asr    --demo
 python -m scripts.verify_fusion --demo
 python -m scripts.verify_rag    --demo
+python -m scripts.verify_llm    --demo
+python -m scripts.verify_response --demo
 ```
 
 ---
@@ -71,68 +74,86 @@ python -m scripts.verify_rag    --demo
 
 ```
 LegalAI/
-â”œâ”€â”€ modules/
-â”‚   â”œâ”€â”€ ocr/                     # Module 1: OCR Document Reader
-â”‚   â”‚   â”œâ”€â”€ reader.py            #   OCRDocumentReader (main pipeline)
-â”‚   â”‚   â”œâ”€â”€ schema.py            #   BoundingBox, OCRBlock, OCRResult (Pydantic v2)
-â”‚   â”‚   â”œâ”€â”€ preprocessor.py      #   Grayscale -> Denoise -> Binarise -> Deskew
-â”‚   â”‚   â”œâ”€â”€ layout.py            #   Heuristic layout (+ LayoutParser opt-in)
-â”‚   â”‚   â”œâ”€â”€ postprocessor.py     #   Legal normalisation + metadata extraction
-â”‚   â”‚   â””â”€â”€ engines/             #   PaddleOCR (primary), Tesseract (fallback)
-â”‚   â”‚
-â”‚   â”œâ”€â”€ htr/                     # Module 2: Handwritten Document Reader
-â”‚   â”‚   â”œâ”€â”€ reader.py            #   HandwritingReader (main pipeline)
-â”‚   â”‚   â”œâ”€â”€ schema.py            #   HTRRegion, HTRResult
-â”‚   â”‚   â”œâ”€â”€ segmenter.py         #   OpenCV + YOLOv8 opt-in
-â”‚   â”‚   â”œâ”€â”€ postprocessor.py     #   SymSpell + legal-term guard
-â”‚   â”‚   â””â”€â”€ engines/             #   TrOCR (primary), Tesseract Devanagari
-â”‚   â”‚
-â”‚   â”œâ”€â”€ asr/                     # Module 3: ASR Voice-to-Text
-â”‚   â”‚   â”œâ”€â”€ reader.py            #   ASRReader (main pipeline)
-â”‚   â”‚   â”œâ”€â”€ schema.py            #   ASRSegment, ASRResult
-â”‚   â”‚   â”œâ”€â”€ preprocessor.py      #   Audio load -> 16kHz resample -> RMS normalise
-â”‚   â”‚   â”œâ”€â”€ postprocessor.py     #   logprob->confidence, silence filter, legal corrections
-â”‚   â”‚   â””â”€â”€ engines/             #   Whisper (primary), faster-whisper (opt-in)
-â”‚   â”‚
-â”‚   â”œâ”€â”€ fusion/                  # Module 4: Text Fusion & Pre-processing
-â”‚   â”‚   â”œâ”€â”€ processor.py         #   TextFusionProcessor (main pipeline)
-â”‚   â”‚   â”œâ”€â”€ schema.py            #   FusedDocument, ModalityBlock, ReviewFlag
-â”‚   â”‚   â””â”€â”€ cleaner.py           #   NFKC clean, Jaccard dedup, review-flag extraction
-â”‚   â”‚
-â”‚   â””â”€â”€ rag/                     # Module 5: RAG Ingestion & Retrieval
-â”‚       â”œâ”€â”€ chunker.py           #   Sentence-aware sliding window chunker
-â”‚       â”œâ”€â”€ embedder.py          #   Pluggable embedder (sentence-transformers / Gemini)
-â”‚       â”œâ”€â”€ vector_store.py      #   Abstract store + ChromaDB / FAISS / mock adapters
-â”‚       â”œâ”€â”€ retriever.py         #   Cosine search + MMR reranking
-â”‚       â”œâ”€â”€ ingestor.py          #   RAGIngestor: FusedDocument -> vector store
-â”‚       â”œâ”€â”€ pipeline.py          #   RAGPipeline: query -> retrieved chunks
-â”‚       â””â”€â”€ schema.py            #   Chunk, RetrievalResult, RAGQuery (Pydantic v2)
-â”‚
-â”œâ”€â”€ api/
-â”‚   â”œâ”€â”€ main.py                  # FastAPI app v0.5.0 (mounts all routers)
-â”‚   â”œâ”€â”€ ocr_router.py            # POST /api/v1/ocr/process
-â”‚   â”œâ”€â”€ htr_router.py            # POST /api/v1/htr/process
-â”‚   â”œâ”€â”€ asr_router.py            # POST /api/v1/asr/process
-â”‚   â”œâ”€â”€ fusion_router.py         # POST /api/v1/fusion/fuse
-â”‚   â””â”€â”€ rag_router.py            # POST /api/v1/rag/ingest  POST /api/v1/rag/query
-â”‚
-â”œâ”€â”€ tests/
-â”‚   â”œâ”€â”€ ocr/    (78 tests)
-â”‚   â”œâ”€â”€ htr/    (89 tests)
-â”‚   â”œâ”€â”€ asr/    (122 tests)
-â”‚   â”œâ”€â”€ fusion/ (87 tests)
-â”‚   â””â”€â”€ rag/    (94 tests)
-â”‚
-â”œâ”€â”€ scripts/
-â”‚   â”œâ”€â”€ verify_ocr.py
-â”‚   â”œâ”€â”€ verify_htr.py
-â”‚   â”œâ”€â”€ verify_asr.py
-â”‚   â”œâ”€â”€ verify_fusion.py
-â”‚   â””â”€â”€ verify_rag.py
-â”‚
-â”œâ”€â”€ pyproject.toml               # Project config + optional dep groups
-â”œâ”€â”€ README.md
-â””â”€â”€ WALKTHROUGH.md               # Deep-dive per-module architecture docs
+|-- modules/
+|   |-- ocr/                     # Module 1: OCR Document Reader
+|   |   |-- reader.py            #   OCRDocumentReader (main pipeline)
+|   |   |-- schema.py            #   BoundingBox, OCRBlock, OCRResult (Pydantic v2)
+|   |   |-- preprocessor.py      #   Grayscale -> Denoise -> Binarise -> Deskew
+|   |   |-- layout.py            #   Heuristic layout (+ LayoutParser opt-in)
+|   |   |-- postprocessor.py     #   Legal normalisation + metadata extraction
+|   |   `-- engines/             #   PaddleOCR (primary), Tesseract (fallback)
+|   |
+|   |-- htr/                     # Module 2: Handwritten Document Reader
+|   |   |-- reader.py            #   HandwritingReader (main pipeline)
+|   |   |-- schema.py            #   HTRRegion, HTRResult
+|   |   |-- segmenter.py         #   OpenCV + YOLOv8 opt-in
+|   |   |-- postprocessor.py     #   SymSpell + legal-term guard
+|   |   `-- engines/             #   TrOCR (primary), Tesseract Devanagari
+|   |
+|   |-- asr/                     # Module 3: ASR Voice-to-Text
+|   |   |-- reader.py            #   ASRReader (main pipeline)
+|   |   |-- schema.py            #   ASRSegment, ASRResult
+|   |   |-- preprocessor.py      #   Audio load -> 16kHz resample -> RMS normalise
+|   |   |-- postprocessor.py     #   logprob->confidence, silence filter, legal corrections
+|   |   `-- engines/             #   Whisper (primary), faster-whisper (opt-in)
+|   |
+|   |-- fusion/                  # Module 4: Text Fusion & Pre-processing
+|   |   |-- processor.py         #   TextFusionProcessor (main pipeline)
+|   |   |-- schema.py            #   FusedDocument, ModalityBlock, ReviewFlag
+|   |   `-- cleaner.py           #   NFKC clean, Jaccard dedup, review-flag extraction
+|   |
+|   |-- rag/                     # Module 5: RAG Ingestion & Retrieval
+|   |   |-- chunker.py           #   Sentence-aware sliding window chunker
+|   |   |-- embedder.py          #   Pluggable embedder (sentence-transformers / Gemini)
+|   |   |-- vector_store.py      #   Abstract store + ChromaDB / FAISS / mock adapters
+|   |   |-- retriever.py         #   Cosine search + MMR reranking
+|   |   |-- ingestor.py          #   RAGIngestor: FusedDocument -> vector store
+|   |   |-- pipeline.py          #   RAGPipeline: query -> retrieved chunks
+|   |   `-- schema.py            #   Chunk, RetrievalResult, RAGQuery (Pydantic v2)
+|   |
+|   |-- llm/                     # Module 6: LLM Legal Reasoning
+|   |   |-- reasoner.py          #   LegalReasoner (main pipeline)
+|   |   |-- prompt_builder.py    #   System + user prompt assembly
+|   |   |-- schema.py            #   Citation, LegalQuery, LegalAnswer
+|   |   `-- engines/             #   GeminiEngine (primary), MockLLMEngine (tests)
+|   |
+|   `-- response/                # Module 7: Response Generation
+|       |-- formatter.py         #   ResponseFormatter (main pipeline)
+|       |-- citation_builder.py  #   Deduplicate, sort, index citations
+|       `-- schema.py            #   CitationBlock, FormattedResponse
+|
+|-- api/
+|   |-- main.py                  # FastAPI app (mounts all routers)
+|   |-- ocr_router.py            # POST /api/v1/ocr/process
+|   |-- htr_router.py            # POST /api/v1/htr/process
+|   |-- asr_router.py            # POST /api/v1/asr/process
+|   |-- fusion_router.py         # POST /api/v1/fusion/fuse
+|   |-- rag_router.py            # POST /api/v1/rag/ingest  POST /api/v1/rag/query
+|   |-- llm_router.py            # POST /api/v1/llm/reason
+|   `-- response_router.py       # POST /api/v1/response/format
+|
+|-- tests/
+|   |-- ocr/    (78 tests)
+|   |-- htr/    (89 tests)
+|   |-- asr/    (122 tests)
+|   |-- fusion/ (87 tests)
+|   |-- rag/    (73 tests)
+|   |-- llm/    (68 tests)
+|   `-- response/ (51 tests)
+|
+|-- scripts/
+|   |-- verify_ocr.py
+|   |-- verify_htr.py
+|   |-- verify_asr.py
+|   |-- verify_fusion.py
+|   |-- verify_rag.py
+|   |-- verify_llm.py
+|   `-- verify_response.py
+|
+|-- pyproject.toml               # Project config + optional dep groups
+|-- README.md
+|-- WALKTHROUGH.md               # Deep-dive per-module architecture docs
+`-- literature_review.md         # Review of 20 key research papers
 ```
 
 ---
@@ -197,7 +218,7 @@ pip install paddlepaddle paddleocr   # for scanned images (~500 MB)
 
 ## Module 2: HTR Handwriting Reader
 
-Detects and recognises handwritten regions: **standalone notes, margin annotations, signatures, table fill-ins**. Reuses `BoundingBox` and `ImagePreprocessor` from Module 1 â€” no code duplication.
+Detects and recognises handwritten regions: **standalone notes, margin annotations, signatures, table fill-ins**. Reuses `BoundingBox` and `ImagePreprocessor` from Module 1 - no code duplication.
 
 ### Python usage
 
@@ -382,7 +403,88 @@ pip install faiss-cpu                        # optional FAISS backend
 
 ---
 
-## Running the Full API (Modules 1-5)
+## Module 6: LLM Legal Reasoning
+
+Takes FusedDocument + RAG retrieval context and drives a grounded LLM (Gemini / Mock) to produce cited legal answers.
+
+### Python usage
+
+```python
+from modules.llm import LegalReasoner, LegalQuery
+
+# Default mock (no API key needed)
+reasoner = LegalReasoner()
+
+# Production Gemini
+import os; os.environ["GEMINI_API_KEY"] = "your-key"
+from modules.llm.engines.gemini_engine import GeminiEngine
+reasoner = LegalReasoner(engine=GeminiEngine())
+
+query = LegalQuery(
+    query="What is the punishment under Section 138 NI Act?",
+    fused_document_text=fused_doc.for_llm(),
+    retrieval_context=retrieval_result.context_for_llm,
+)
+answer = reasoner.reason(query)
+
+print(answer.answer_text)
+print(f"Confidence: {answer.confidence}% | Grounded: {answer.is_grounded}")
+for cit in answer.citations:
+    print(f"  [{cit.source_modality}] {cit.text_excerpt[:60]}")
+```
+
+### CLI / REST
+
+```powershell
+python -m scripts.verify_llm --demo
+python -m scripts.verify_llm --query "Section 138 dishonour cheque"
+
+curl -X POST http://localhost:8001/api/v1/llm/reason \
+     -H "Content-Type: application/json" \
+     -d '{"query": "What is the penalty under Section 138 NI Act?"}'
+```
+
+---
+
+## Module 7: Response Generation
+
+Formats a `LegalAnswer` from Module 6 into user-facing responses in Markdown, Plain, HTML, or JSON.
+
+### Python usage
+
+```python
+from modules.response import ResponseFormatter
+
+formatter = ResponseFormatter()
+
+# Markdown for UI rendering
+response = formatter.format(legal_answer)
+print(response.to_markdown())
+
+# Plain text for email / logging
+print(formatter.format(legal_answer, fmt="plain").to_plain())
+
+# HTML for web embedding
+print(formatter.format(legal_answer, fmt="html").to_html())
+
+# JSON summary for API
+import json
+print(json.dumps(formatter.format(legal_answer).to_json_summary(), indent=2))
+```
+
+### CLI / REST
+
+```powershell
+python -m scripts.verify_response --demo
+
+curl -X POST http://localhost:8001/api/v1/response/format \
+     -H "Content-Type: application/json" \
+     -d '{"format": "markdown", "query": "...", "answer_text": "..."}'
+```
+
+---
+
+## Running the Full API (Modules 1-7)
 
 ```powershell
 uvicorn api.main:app --reload --port 8001
@@ -394,6 +496,8 @@ curl http://localhost:8001/api/v1/htr/health
 curl http://localhost:8001/api/v1/asr/health
 curl http://localhost:8001/api/v1/fusion/health
 curl http://localhost:8001/api/v1/rag/health
+curl http://localhost:8001/api/v1/llm/health
+curl http://localhost:8001/api/v1/response/health
 ```
 
 ---
@@ -405,11 +509,13 @@ curl http://localhost:8001/api/v1/rag/health
 pytest tests/ -v --cov=modules
 
 # Individual modules
-pytest tests/ocr/    -v --cov=modules/ocr
-pytest tests/htr/    -v --cov=modules/htr
-pytest tests/asr/    -v --cov=modules/asr
-pytest tests/fusion/ -v --cov=modules/fusion
-pytest tests/rag/    -v --cov=modules/rag
+pytest tests/ocr/      -v --cov=modules/ocr
+pytest tests/htr/      -v --cov=modules/htr
+pytest tests/asr/      -v --cov=modules/asr
+pytest tests/fusion/   -v --cov=modules/fusion
+pytest tests/rag/      -v --cov=modules/rag
+pytest tests/llm/      -v --cov=modules/llm
+pytest tests/response/ -v --cov=modules/response
 ```
 
 ---
@@ -426,10 +532,10 @@ docker-compose up
 
 ## Swapping Engines
 
-All modules use abstract engine interfaces â€” drop in your own without changing any pipeline code:
+All modules use abstract engine interfaces - drop in your own without changing any pipeline code:
 
 ```python
-# Module 5: custom embedder
+# Custom embedder (Module 5)
 from modules.rag.embedder import BaseEmbedder
 
 class MyEmbedder(BaseEmbedder):
@@ -438,10 +544,14 @@ class MyEmbedder(BaseEmbedder):
 
 pipeline = RAGPipeline(embedder=MyEmbedder())
 
-# Module 5: custom vector store
+# Custom vector store (Module 5)
 from modules.rag.vector_store import BaseVectorStore
 # implement upsert() / query() / delete_collection()
 pipeline = RAGPipeline(store=MyVectorStore())
+
+# Custom LLM engine (Module 6)
+from modules.llm.engines.base import BaseLLMEngine
+reasoner = LegalReasoner(engine=MyLLMEngine())
 ```
 
 ---
@@ -471,5 +581,4 @@ confidence < 70  ->  review_required: true          (all modules)
 
 ---
 
-*Last updated: 2026-09-23 â€” Modules 1-7 complete*
-
+*Last updated: 2026-09-23 - Modules 1-7 complete*
