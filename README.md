@@ -58,6 +58,12 @@ pytest tests/ -v --cov=modules
 uvicorn api.main:app --reload --port 8001
 # Interactive docs: http://localhost:8001/docs
 
+# Start the Frontend UI (React + Vite)
+cd frontend
+npm install
+npm run dev
+# Frontend runs at: http://localhost:3000
+
 # Quick demos (no heavy models required)
 python -m scripts.verify_ocr    --demo
 python -m scripts.verify_htr    --demo
