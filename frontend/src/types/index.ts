@@ -39,6 +39,19 @@ export interface LegalCase {
   hearings: CaseHearing[];
 }
 
+// ─── General Legal Document / Bare Act / Law ──────────────────────────────
+export interface GeneralDocument {
+  id: string;
+  title: string;
+  category: 'Statute / Bare Act' | 'Code / Procedure' | 'Precedent / Landmark Case' | 'Regulation';
+  actYear?: string;
+  jurisdiction: string;
+  summary: string;
+  fullText: string;
+  citations: string[];
+  lastUpdated: string;
+}
+
 // ─── OCR Types ─────────────────────────────────────────────────────────────
 export interface BoundingBox {
   x0: number;

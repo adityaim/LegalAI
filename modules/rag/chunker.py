@@ -77,7 +77,7 @@ def _detect_modality_for_offset(text: str, char_offset: int) -> str:
 class ChunkerConfig:
     chunk_size: int = 512    # target tokens per chunk
     overlap: int = 64        # overlap tokens between adjacent chunks
-    min_chunk: int = 32      # drop chunks shorter than this (merge into prev)
+    min_chunk: int = 1       # allow shorter single-sentence chunks so short briefs/queries are ingested
 
 
 class SentenceAwareChunker:

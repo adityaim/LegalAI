@@ -99,25 +99,40 @@ export default function Cases() {
 
     try {
       let extractedText = '';
-      const isPdfOrImage = file.type.includes('pdf') || file.type.includes('image');
-      const isAudio = file.type.includes('audio');
+      const isAudio = file.type.includes('audio') || /\.(wav|mp3|ogg|m4a|aac)$/i.test(file.name);
+      const isDocOrImage = file.type.includes('pdf') || file.type.includes('image') ||
+        /\.(pdf|png|jpg|jpeg|webp|tiff|bmp|docx|doc|txt|md|csv|json)$/i.test(file.name);
 
-      if (isPdfOrImage) {
-        try {
-          const ocrResult = await processOCR(file);
-          extractedText = ocrResult.full_text || 'OCR completed with structured text.';
-        } catch {
-          extractedText = `Document attached: ${file.name} (${(file.size / 1024).toFixed(1)} KB)`;
-        }
-      } else if (isAudio) {
+      if (isAudio) {
         try {
           const asrResult = await processASR(file);
           extractedText = asrResult.transcript || 'Audio transcription completed.';
         } catch {
           extractedText = `Audio recording attached: ${file.name}`;
         }
+      } else if (isDocOrImage) {
+        try {
+          const ocrResult = await processOCR(file);
+          extractedText = ocrResult.full_text || `Document processed: ${file.name}`;
+        } catch (err: unknown) {
+          // If server OCR fails for plain text/md/csv, read directly in browser as fallback
+          if (/\.(txt|md|csv|json)$/i.test(file.name)) {
+            try {
+              extractedText = await file.text();
+            } catch {
+              extractedText = `Document attached: ${file.name} (${(file.size / 1024).toFixed(1)} KB)`;
+            }
+          } else {
+            extractedText = `Document attached: ${file.name} (${(file.size / 1024).toFixed(1)} KB)`;
+          }
+        }
       } else {
-        extractedText = `File attached: ${file.name}`;
+        // Fallback text reader
+        try {
+          extractedText = await file.text();
+        } catch {
+          extractedText = `File attached: ${file.name} (${(file.size / 1024).toFixed(1)} KB)`;
+        }
       }
 
       const caseFile: CaseFile = {

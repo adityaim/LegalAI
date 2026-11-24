@@ -21,6 +21,10 @@ from __future__ import annotations
 import logging
 import os
 
+from dotenv import load_dotenv
+
+load_dotenv()
+
 from fastapi import APIRouter, HTTPException
 from fastapi.responses import JSONResponse
 

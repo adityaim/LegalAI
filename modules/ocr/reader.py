@@ -60,7 +60,7 @@ logger = logging.getLogger(__name__)
 # ─── Constants ────────────────────────────────────────────────────────────────
 
 TARGET_DPI = 300
-MIN_NATIVE_TEXT_CHARS = 50   # pages with fewer chars are treated as scanned
+MIN_NATIVE_TEXT_CHARS = 1   # Always capture native text if present, rather than requiring 50 chars
 
 SUPPORTED_IMAGE_EXTS = {".jpg", ".jpeg", ".png", ".tiff", ".tif", ".webp", ".bmp"}
 SUPPORTED_PDF_EXTS = {".pdf"}
@@ -237,18 +237,34 @@ class OCRDocumentReader:
                     native_text, page, page_num
                 )
             else:
-                # Page is scanned — rasterise and OCR
-                logger.debug("Page %d: native text too short (%d chars), running OCR",
-                             page_num, len(native_text))
-                matrix = fitz.Matrix(self.config.rasterise_dpi / 72, self.config.rasterise_dpi / 72)
-                pix = page.get_pixmap(matrix=matrix, colorspace=fitz.csRGB)
-                img_array = np.frombuffer(pix.samples, dtype=np.uint8).reshape(
-                    pix.height, pix.width, 3
-                )
-                # PyMuPDF returns RGB; convert to BGR for OpenCV
-                import cv2
-                bgr = cv2.cvtColor(img_array, cv2.COLOR_RGB2BGR)
-                page_blocks = self._process_scanned_page(bgr, page_num)
+                # Page has no native text layer (scanned).
+                # Check for PyMuPDF integrated OCR with tessdata
+                tessdata_path = Path(__file__).resolve().parent.parent.parent / "models" / "tessdata"
+                tp = None
+                if tessdata_path.exists():
+                    try:
+                        tess_lang = "hin" if "hi" in self.config.language.lower() else "eng"
+                        tp = page.get_textpage_ocr(language=tess_lang, tessdata=str(tessdata_path), dpi=self.config.rasterise_dpi)
+                    except Exception as e:
+                        logger.debug("PyMuPDF get_textpage_ocr failed: %s", e)
+
+                ocr_blocks = tp.extractBLOCKS() if tp is not None else []
+                if ocr_blocks:
+                    logger.debug("Page %d: extracted via PyMuPDF OCR (%d blocks)", page_num, len(ocr_blocks))
+                    page_blocks = self._raw_blocks_to_blocks(ocr_blocks, page.rect.height, page_num)
+                else:
+                    # Fall back to rasterise and engine OCR
+                    logger.debug("Page %d: native text too short (%d chars), running OCR",
+                                 page_num, len(native_text))
+                    matrix = fitz.Matrix(self.config.rasterise_dpi / 72, self.config.rasterise_dpi / 72)
+                    pix = page.get_pixmap(matrix=matrix, colorspace=fitz.csRGB)
+                    img_array = np.frombuffer(pix.samples, dtype=np.uint8).reshape(
+                        pix.height, pix.width, 3
+                    )
+                    # PyMuPDF returns RGB; convert to BGR for OpenCV
+                    import cv2
+                    bgr = cv2.cvtColor(img_array, cv2.COLOR_RGB2BGR)
+                    page_blocks = self._process_scanned_page(bgr, page_num)
 
             all_blocks.extend(page_blocks)
 
@@ -256,33 +272,24 @@ class OCRDocumentReader:
         doc.close()
         return all_blocks, page_count
 
-    def _native_text_to_blocks(
-        self, text: str, page, page_num: int  # noqa: ANN001
+    def _raw_blocks_to_blocks(
+        self, raw_blocks: list, page_height: float, page_num: int
     ) -> list[OCRBlock]:
-        """
-        Convert PyMuPDF native text extraction to OCRBlock list.
-
-        PyMuPDF ``get_text("blocks")`` returns structured block data with
-        bounding boxes.  We use this for richer output instead of raw text.
-        """
-        raw_blocks = page.get_text("blocks")  # list of (x0,y0,x1,y1,text,block_no,block_type)
         result_blocks: list[OCRBlock] = []
-
         for raw in raw_blocks:
             if len(raw) < 5:
                 continue
             x0, y0, x1, y1, block_text = raw[0], raw[1], raw[2], raw[3], raw[4]
-            block_text = block_text.strip()
+            block_text = str(block_text).strip()
             if not block_text:
                 continue
 
-            block_type = self._classify_native_block(block_text, y0, page.rect.height)
-
+            block_type = self._classify_native_block(block_text, y0, page_height)
             result_blocks.append(OCRBlock(
                 page=page_num,
                 type=block_type,
                 text=block_text,
-                confidence=99.0,  # native text is essentially perfect
+                confidence=95.0,
                 bbox=BoundingBox(
                     x0=float(x0), y0=float(y0),
                     x1=float(x1), y1=float(y1),
@@ -291,17 +298,28 @@ class OCRDocumentReader:
                 review_required=False,
                 ocr_engine="pymupdf_text",
             ))
-
         return result_blocks
+
+    def _native_text_to_blocks(
+        self, text: str, page, page_num: int  # noqa: ANN001
+    ) -> list[OCRBlock]:
+        """
+        Convert PyMuPDF native text extraction to OCRBlock list.
+
+        PyMuPDF ``get_text("blocks")`` returns structured block data with
+        bounding boxes. We use this for richer output instead of raw text.
+        """
+        raw_blocks = page.get_text("blocks")  # list of (x0,y0,x1,y1,text,block_no,block_type)
+        return self._raw_blocks_to_blocks(raw_blocks, page.rect.height, page_num)
 
     @staticmethod
     def _classify_native_block(text: str, y0: float, page_height: float) -> str:
         """Classify a native PyMuPDF block by position and content."""
         rel_y = y0 / page_height if page_height else 0.5
 
-        if rel_y > 0.92:
+        if rel_y > 0.95:
             return "footer"
-        if rel_y < 0.05 and len(text) < 50:
+        if rel_y < 0.03 and len(text) < 10 and text.isdigit():
             return "page_number"
 
         # Heuristic: if text is short and in the top 20%, likely heading
@@ -316,6 +334,26 @@ class OCRDocumentReader:
 
     def _process_image(self, path: Path) -> tuple[list[OCRBlock], int]:
         """Load a single image file and run OCR on it."""
+        # Try PyMuPDF built-in OCR first if tessdata is available
+        tessdata_path = Path(__file__).resolve().parent.parent.parent / "models" / "tessdata"
+        if tessdata_path.exists():
+            try:
+                import fitz
+                img_doc = fitz.open(str(path))
+                pdf_bytes = img_doc.convert_to_pdf()
+                pdf_doc = fitz.open("pdf", pdf_bytes)
+                page = pdf_doc[0]
+                tess_lang = "hin" if "hi" in self.config.language.lower() else "eng"
+                tp = page.get_textpage_ocr(language=tess_lang, tessdata=str(tessdata_path), dpi=self.config.rasterise_dpi)
+                ocr_blocks = tp.extractBLOCKS() if tp is not None else []
+                height = page.rect.height
+                pdf_doc.close()
+                img_doc.close()
+                if ocr_blocks:
+                    return self._raw_blocks_to_blocks(ocr_blocks, height, 1), 1
+            except Exception as e:
+                logger.debug("PyMuPDF image OCR failed: %s", e)
+
         from PIL import Image
         pil_img = Image.open(str(path))
         bgr = pil_to_bgr(pil_img)

@@ -2,6 +2,7 @@ import { BrowserRouter, Routes, Route, Navigate } from 'react-router-dom';
 import Layout from './components/Layout';
 import Chat from './pages/Chat';
 import Cases from './pages/Cases';
+import Documents from './pages/Documents';
 import Pipeline from './pages/Pipeline';
 import Dashboard from './pages/Dashboard';
 import { CaseProvider } from './services/CaseContext';
@@ -17,9 +18,11 @@ function App() {
             <Route path="/" element={<Chat />} />
             {/* 2. Cases matter */}
             <Route path="/cases" element={<Cases />} />
-            {/* 3. Pipeline on 3rd */}
+            {/* 3. Documents & Laws Library */}
+            <Route path="/documents" element={<Documents />} />
+            {/* 4. Pipeline */}
             <Route path="/pipeline" element={<Pipeline />} />
-            {/* 4. Dashboard on 4th */}
+            {/* 5. Dashboard */}
             <Route path="/dashboard" element={<Dashboard />} />
             {/* Fallback */}
             <Route path="*" element={<Navigate to="/" replace />} />

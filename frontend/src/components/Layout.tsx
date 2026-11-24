@@ -2,6 +2,7 @@ import { NavLink, Outlet } from 'react-router-dom';
 import {
   MessageSquare,
   Briefcase,
+  BookOpen,
   GitBranch,
   LayoutDashboard,
   Scale,
@@ -79,13 +80,16 @@ export default function Layout() {
           </div>
         </div>
 
-        {/* Primary Navigation without numbers or 'Workflow' label */}
+        {/* Primary Navigation */}
         <nav style={{ flex: 1, padding: '20px 14px', display: 'flex', flexDirection: 'column', gap: 4 }}>
           {/* Legal Chat */}
           <NavItem to="/" icon={<MessageSquare size={18} />} label="Legal Chat" badge="Grounded QA" />
 
           {/* Cases Matter */}
           <NavItem to="/cases" icon={<Briefcase size={18} />} label="Cases Matter" />
+
+          {/* Documents & Laws Library */}
+          <NavItem to="/documents" icon={<BookOpen size={18} />} label="Documents & Laws" badge="Library" />
 
           {/* Pipeline */}
           <NavItem to="/pipeline" icon={<GitBranch size={18} />} label="Pipeline" />

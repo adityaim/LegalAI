@@ -30,12 +30,14 @@ from __future__ import annotations
 
 import logging
 import tempfile
+import uuid
 from pathlib import Path
 
 from fastapi import APIRouter, File, HTTPException, Query, UploadFile, status
 from fastapi.responses import JSONResponse
 
 from modules.ocr import OCRDocumentReader, OCRResult, ReaderConfig
+from modules.ocr.schema import OCRBlock
 
 logger = logging.getLogger(__name__)
 
@@ -50,6 +52,9 @@ ALLOWED_CONTENT_TYPES = {
     "image/tiff",
     "image/webp",
     "image/bmp",
+    "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+    "application/msword",
+    "text/plain",
     # Some clients send generic binary
     "application/octet-stream",
 }
@@ -116,6 +121,66 @@ async def process_document(
     with tempfile.NamedTemporaryFile(suffix=suffix, delete=False) as tmp:
         tmp.write(contents)
         tmp_path = Path(tmp.name)
+
+    # ── Handle plain text or Word documents directly ───────────────────────
+    if suffix in (".docx", ".doc"):
+        try:
+            import docx
+            doc = docx.Document(tmp_path)
+            extracted_text = "\n".join(p.text for p in doc.paragraphs if p.text.strip())
+            result = OCRResult(
+                document_id=str(uuid.uuid4()),
+                source="OCR",
+                language=lang.split("+")[0],
+                pages=max(1, len(doc.paragraphs) // 15),
+                full_text=extracted_text,
+                blocks=[
+                    OCRBlock(
+                        block_id=f"docx-{i}",
+                        page=1,
+                        text=p.text.strip(),
+                        confidence=98.0,
+                        x0=0, y0=0, x1=100, y1=100,
+                        type="body",
+                    )
+                    for i, p in enumerate(doc.paragraphs) if p.text.strip()
+                ],
+                metadata={},
+                processing_time_s=0.05,
+            )
+            return JSONResponse(content=result.model_dump())
+        except Exception as exc:
+            logger.warning("DOCX extraction failed, falling back to OCR: %s", exc)
+        finally:
+            tmp_path.unlink(missing_ok=True)
+
+    if suffix in (".txt", ".md", ".csv", ".json"):
+        try:
+            extracted_text = contents.decode("utf-8", errors="replace")
+            result = OCRResult(
+                document_id=str(uuid.uuid4()),
+                source="OCR",
+                language=lang.split("+")[0],
+                pages=1,
+                full_text=extracted_text,
+                blocks=[
+                    OCRBlock(
+                        block_id="txt-1",
+                        page=1,
+                        text=extracted_text,
+                        confidence=99.0,
+                        x0=0, y0=0, x1=100, y1=100,
+                        type="body",
+                    )
+                ],
+                metadata={},
+                processing_time_s=0.01,
+            )
+            return JSONResponse(content=result.model_dump())
+        except Exception as exc:
+            logger.warning("Text extraction failed: %s", exc)
+        finally:
+            tmp_path.unlink(missing_ok=True)
 
     try:
         # ── Configure and run reader ───────────────────────────────────────

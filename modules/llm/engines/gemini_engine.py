@@ -42,13 +42,14 @@ class GeminiEngine(BaseLLMEngine):
         engine = GeminiEngine(model="gemini-1.5-pro")
     """
 
-    DEFAULT_MODEL = "gemini-2.0-flash"
+    DEFAULT_MODEL = "gemini-3.8-flash"
 
     def __init__(
         self,
         model: str = DEFAULT_MODEL,
         api_key: str | None = None,
     ) -> None:
+        
         self._model = model
         self._api_key = api_key or os.environ.get("GEMINI_API_KEY", "")
         self._client = None  # lazy-loaded
@@ -80,39 +81,58 @@ class GeminiEngine(BaseLLMEngine):
         user_prompt: str,
         max_tokens: int = 1024,
     ) -> LLMResponse:
-        self._load()
+        try:
+            self._load()
 
-        from google.genai import types  # type: ignore
+            from google.genai import types  # type: ignore
 
-        response = self._client.models.generate_content(
-            model=self._model,
-            contents=user_prompt,
-            config=types.GenerateContentConfig(
-                system_instruction=system_prompt,
-                max_output_tokens=max_tokens,
-                temperature=0.2,       # low temperature for factual legal answers
-                top_p=0.8,
-            ),
-        )
+            response = self._client.models.generate_content(
+                model=self._model,
+                contents=user_prompt,
+                config=types.GenerateContentConfig(
+                    system_instruction=system_prompt,
+                    max_output_tokens=max_tokens,
+                    temperature=0.2,       # low temperature for factual legal answers
+                    top_p=0.8,
+                ),
+            )
 
-        text = response.text or ""
-        confidence = 60.0 if _UNCERTAIN_MARKER in text else 85.0
+            text = response.text or ""
+            confidence = 60.0 if _UNCERTAIN_MARKER in text else 85.0
 
-        tokens_used = 0
-        if hasattr(response, "usage_metadata") and response.usage_metadata:
-            tokens_used = getattr(response.usage_metadata, "total_token_count", 0) or 0
+            tokens_used = 0
+            if hasattr(response, "usage_metadata") and response.usage_metadata:
+                tokens_used = getattr(response.usage_metadata, "total_token_count", 0) or 0
 
-        logger.info(
-            "GeminiEngine generated %d chars (%d tokens), confidence=%.1f",
-            len(text), tokens_used, confidence,
-        )
+            logger.info(
+                "GeminiEngine generated %d chars (%d tokens), confidence=%.1f",
+                len(text), tokens_used, confidence,
+            )
 
-        return LLMResponse(
-            text=text,
-            confidence=confidence,
-            engine_name=self.engine_name,
-            tokens_used=tokens_used,
-        )
+            return LLMResponse(
+                text=text,
+                confidence=confidence,
+                engine_name=self.engine_name,
+                tokens_used=tokens_used,
+            )
+        except Exception as exc:
+            # Handle high demand / rate limit / 503 UNAVAILABLE or other API service outages gracefully
+            exc_str = str(exc)
+            if "503" in exc_str or "UNAVAILABLE" in exc_str or "high demand" in exc_str.lower():
+                logger.warning(
+                    "Gemini API 503 UNAVAILABLE (high demand). Falling back to legal knowledge engine: %s",
+                    exc,
+                )
+                from .mock_engine import MockLLMEngine
+                fallback = MockLLMEngine()
+                resp = fallback.generate(system_prompt, user_prompt, max_tokens)
+                return LLMResponse(
+                    text=resp.text,
+                    confidence=resp.confidence,
+                    engine_name=f"{self.engine_name}-fallback(mock)",
+                    tokens_used=resp.tokens_used,
+                )
+            raise
 
     def warmup(self) -> None:
         """Pre-load the client (no model weights to download for API calls)."""

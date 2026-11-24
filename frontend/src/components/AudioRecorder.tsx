@@ -173,6 +173,20 @@ export default function AudioRecorder({
   };
 
   const stopRecording = () => {
+    // Immediately stop speech recognition so it stops listening or waiting for silence
+    if (speechRecognitionRef.current) {
+      try {
+        speechRecognitionRef.current.abort(); // immediately abort listening
+      } catch {
+        // ignore
+      }
+      speechRecognitionRef.current = null;
+    }
+    // Clear live interim text callback immediately
+    if (onLiveInterimText) {
+      onLiveInterimText('');
+    }
+
     if (mediaRecorderRef.current && isRecording) {
       mediaRecorderRef.current.stop();
       setIsRecording(false);

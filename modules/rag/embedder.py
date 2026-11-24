@@ -26,6 +26,7 @@ from __future__ import annotations
 import hashlib
 import logging
 import math
+import re
 from abc import ABC, abstractmethod
 
 logger = logging.getLogger(__name__)
@@ -90,15 +91,29 @@ class MockEmbedder(BaseEmbedder):
     def embed(self, texts: list[str]) -> list[list[float]]:
         results = []
         for text in texts:
+            words = re.findall(r"[a-zA-Z0-9_\u0900-\u097F]+", text.lower())
+            vec = [0.0] * self._dim
+            if not words:
+                digest = hashlib.sha256(text.encode("utf-8")).digest()
+                raw = []
+                while len(raw) < self._dim:
+                    raw.extend(digest)
+                floats = [b / 255.0 - 0.5 for b in raw[: self._dim]]
+                norm = math.sqrt(sum(f * f for f in floats)) or 1.0
+                results.append([f / norm for f in floats])
+                continue
+
+            for w in words:
+                h = int(hashlib.md5(w.encode("utf-8")).hexdigest(), 16)
+                vec[h % self._dim] += 1.0
+
+            # Slight hash bleed for uniqueness among texts with disjoint uncommon words
             digest = hashlib.sha256(text.encode("utf-8")).digest()
-            # Repeat digest bytes to fill dim floats
-            raw = []
-            while len(raw) < self._dim:
-                raw.extend(digest)
-            floats = [b / 255.0 - 0.5 for b in raw[: self._dim]]
-            # L2-normalise
-            norm = math.sqrt(sum(f * f for f in floats)) or 1.0
-            results.append([f / norm for f in floats])
+            for i in range(self._dim):
+                vec[i] += (digest[i % len(digest)] / 255.0 - 0.5) * 0.05
+
+            norm = math.sqrt(sum(f * f for f in vec)) or 1.0
+            results.append([f / norm for f in vec])
         return results
 
 

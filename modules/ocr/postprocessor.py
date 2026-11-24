@@ -163,20 +163,28 @@ class LegalTextPostprocessor:
         Produce the ``full_text`` string from a list of processed blocks.
 
         Headings are separated by double newlines; body blocks by single
-        newlines; footers and page numbers are omitted from the main text.
+        newlines; footers and page numbers are omitted from the main text
+        unless they are the only content present.
         """
         parts: list[str] = []
+        fallback_parts: list[str] = []
         for block in blocks:
-            if block.type in ("footer", "page_number"):
-                continue
             text = block.text.strip()
             if not text:
+                continue
+            fallback_parts.append(text)
+            if block.type in ("footer", "page_number"):
                 continue
             if block.type == "heading":
                 parts.append(f"\n\n{text}\n")
             else:
                 parts.append(text)
-        return "\n".join(parts).strip()
+
+        merged = "\n".join(parts).strip()
+        if not merged and fallback_parts:
+            # Avoid dropping text if classifier tagged sole blocks as header/footer
+            return "\n".join(fallback_parts).strip()
+        return merged
 
     def extract_metadata(self, full_text: str) -> DocumentMetadata:
         """

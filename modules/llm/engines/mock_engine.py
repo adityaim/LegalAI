@@ -140,6 +140,107 @@ def _match_knowledge(query_lower: str) -> str | None:
     return best_match if best_score > 0 else None
 
 
+def _answer_from_case_context(user_prompt: str) -> str | None:
+    """Extract answers directly from case brief context when the query specifically asks about it."""
+    q_match = re.search(r"\[LEGAL QUERY\](.*?)\[/LEGAL QUERY\]", user_prompt, re.DOTALL | re.IGNORECASE)
+    query = q_match.group(1).strip() if q_match else user_prompt
+    query_lower = query.lower()
+
+    lines = [line.strip() for line in user_prompt.splitlines() if line.strip()]
+    info: dict[str, str] = {}
+    for line in lines:
+        for key in [
+            "case no", "parties", "court", "relevant statutes", "offences", "offenses",
+            "allegation", "facts", "relief sought", "tribunal", "subject", "dispute",
+            "complainant", "accused", "defence", "defense", "client",
+        ]:
+            if line.lower().startswith(key + ":"):
+                info[key] = line.split(":", 1)[1].strip()
+
+    # 1. Parties inquiry
+    if any(w in query_lower for w in ["who are the parties", "parties", "complainant", "accused", "plaintiff", "defendant"]):
+        if "parties" in info:
+            return (
+                "Based on the case brief on record [1]:\n\n"
+                f"The parties involved in this matter are:\n- {info['parties']} [1]."
+            )
+        party_parts = []
+        if "complainant" in info:
+            party_parts.append(f"Complainant: {info['complainant']}")
+        if "accused" in info:
+            party_parts.append(f"Accused: {info['accused']}")
+        elif "defence" in info or "defense" in info:
+            # check case title / prompt for accused name
+            title_m = re.search(r"State\s+v\.?\s+([A-Za-z\s]+)", user_prompt, re.IGNORECASE)
+            if title_m:
+                party_parts.append(f"Accused: {title_m.group(1).strip()}")
+        if party_parts:
+            return (
+                "Based on the case brief on record [1]:\n\n"
+                "The parties involved in this matter are:\n- " + "\n- ".join(party_parts) + " [1]."
+            )
+
+    # 2. Case Number / Court inquiry
+    if any(w in query_lower for w in ["case number", "case no", "which court", "what court", "forum"]) and ("case no" in info or "court" in info):
+        res = "Based on the case brief on record [1]:\n\n"
+        if "case no" in info:
+            res += f"- Case Number: {info['case no']} [1]\n"
+        if "court" in info:
+            res += f"- Jurisdiction / Forum: {info['court']} [1]\n"
+        return res.strip()
+
+    # 3. Charges / Allegations / Facts inquiry
+    if any(w in query_lower for w in ["charges", "charge", "offence", "offences", "offense", "allegation", "allegations", "facts", "dispute"]) and any(k in info for k in ["offences", "offenses", "allegation", "facts", "dispute", "relevant statutes"]):
+        res = "Based on the factual matrix and pleadings in the case brief [1]:\n\n"
+        for k in ["offences", "offenses", "relevant statutes", "allegation", "facts", "dispute"]:
+            if k in info:
+                res += f"- {k.title()}: {info[k]} [1]\n"
+        return res.strip()
+
+    # 4. Relief sought
+    if any(w in query_lower for w in ["relief", "remedy", "punishment", "prayer"]) and "relief sought" in info:
+        return (
+            "Based on the case pleadings [1]:\n\n"
+            f"- Relief Sought: {info['relief sought']} [1]."
+        )
+
+    # 5. Inquiry into attached document / file / evidence text
+    stopwords = {"what", "does", "say", "about", "the", "is", "in", "and", "for", "to", "a", "an", "of", "this", "that", "attached", "document", "file", "tell", "me"}
+    query_words = set(re.findall(r"[a-zA-Z0-9_\u0900-\u097F]+", query_lower)) - stopwords
+
+    files = re.findall(r"\[ATTACHED FILE:?\s*(.*?)\](.*?)\[/ATTACHED FILE\]", user_prompt, re.DOTALL | re.IGNORECASE)
+    if files:
+        best_file = None
+        best_sents: list[str] = []
+        best_score = 0
+        for filename, content in files:
+            sentences = [s.strip() for s in re.split(r"[\r\n.]+", content) if s.strip()]
+            matched = []
+            score = 0
+            for s in sentences:
+                s_words = set(re.findall(r"[a-zA-Z0-9_\u0900-\u097F]+", s.lower()))
+                overlap = query_words & s_words
+                if overlap:
+                    score += len(overlap)
+                    matched.append(s)
+            if score > best_score:
+                best_score = score
+                best_file = filename
+                best_sents = matched
+
+        if best_file and best_sents:
+            return f"Based on the attached document [{best_file}] [1]:\n\n" + ". ".join(best_sents) + ". [1]"
+        elif any(w in query_lower for w in ["what documents", "documents attached", "files attached", "attached files", "evidence"]):
+            file_names = [f[0].strip() for f in files]
+            return (
+                "Based on the matter record [1]:\n\n"
+                "The following evidentiary documents are attached to this case:\n"
+                + "\n".join(f"- {name} [1]" for name in file_names)
+            )
+
+    return None
+
+
 class MockLLMEngine(BaseLLMEngine):
     """
     Deterministic legal reasoning engine for offline and testing workflows.
@@ -159,29 +260,39 @@ class MockLLMEngine(BaseLLMEngine):
     ) -> LLMResponse:
         text_lower = user_prompt.lower()
 
-        # Check if query matches specialized Indian statutory knowledge base
-        matched_answer = _match_knowledge(text_lower)
-
-        if matched_answer:
-            answer = matched_answer
+        # 1. First prioritize active case-specific context questions
+        case_answer = _answer_from_case_context(user_prompt)
+        if case_answer:
+            answer = case_answer
         else:
-            # Fallback for open-ended or custom context queries
-            if "case brief" in text_lower or "[context]" in text_lower:
-                answer = (
-                    "Based on the analysis of the case pleadings and evidence in context [1]:\n\n"
-                    "1. Procedural Standing: The matter satisfies the requisite statutory prerequisites under Indian law [1].\n"
-                    "2. Merits & Defense: The factual matrix indicates a legally cognizable dispute subject to judicial determination.\n"
-                    "3. Recommended Legal Action: Prompt filing of reply / rejoinder affidavit within the statutory limitation period, "
-                    "accompanied by certified copies of all relevant annexures and supporting precedents [1]."
-                )
+            # 2. Extract query portion for statutory knowledge matching
+            q_match = re.search(r"\[LEGAL QUERY\](.*?)\[/LEGAL QUERY\]", user_prompt, re.DOTALL | re.IGNORECASE)
+            query_for_statutes = q_match.group(1).lower() if q_match else text_lower
+
+            matched_answer = _match_knowledge(query_for_statutes)
+            if not matched_answer:
+                matched_answer = _match_knowledge(text_lower)
+
+            if matched_answer:
+                answer = matched_answer
             else:
-                answer = (
-                    "Based on the statutory framework of Indian law [1]:\n\n"
-                    "1. Applicable Framework: In accordance with Indian jurisprudence and substantive legal codes, "
-                    "remedies are pursued before the competent civil, commercial, or criminal forum having territorial and pecuniary jurisdiction [1].\n"
-                    "2. Procedural Prerequisites: Ensure limitation compliance under the Limitation Act, 1963 and adhere to statutory notice requirements where mandated [1].\n"
-                    "3. Recommended Recourse: Review documentary evidence and seek representation before the appropriate court of record [1]."
-                )
+                # Fallback for open-ended or custom context queries
+                if "case brief" in text_lower or "[context]" in text_lower:
+                    answer = (
+                        "Based on the analysis of the case pleadings and evidence in context [1]:\n\n"
+                        "1. Procedural Standing: The matter satisfies the requisite statutory prerequisites under Indian law [1].\n"
+                        "2. Merits & Defense: The factual matrix indicates a legally cognizable dispute subject to judicial determination.\n"
+                        "3. Recommended Legal Action: Prompt filing of reply / rejoinder affidavit within the statutory limitation period, "
+                        "accompanied by certified copies of all relevant annexures and supporting precedents [1]."
+                    )
+                else:
+                    answer = (
+                        "Based on the statutory framework of Indian law [1]:\n\n"
+                        "1. Applicable Framework: In accordance with Indian jurisprudence and substantive legal codes, "
+                        "remedies are pursued before the competent civil, commercial, or criminal forum having territorial and pecuniary jurisdiction [1].\n"
+                        "2. Procedural Prerequisites: Ensure limitation compliance under the Limitation Act, 1963 and adhere to statutory notice requirements where mandated [1].\n"
+                        "3. Recommended Recourse: Review documentary evidence and seek representation before the appropriate court of record [1]."
+                    )
 
         # Truncate to max_tokens safely
         max_chars = max_tokens * 4
@@ -190,7 +301,7 @@ class MockLLMEngine(BaseLLMEngine):
 
         return LLMResponse(
             text=answer,
-            confidence=88.5,
+            confidence=85.0,
             engine_name=self.engine_name,
             tokens_used=len(answer.split()),
         )

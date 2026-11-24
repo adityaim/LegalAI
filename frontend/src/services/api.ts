@@ -133,12 +133,18 @@ export async function fuseModalities(body: {
 
 // ─── RAG ───────────────────────────────────────────────────────────────────
 
-export async function ragIngest(fusedDoc: Record<string, unknown>): Promise<{
+export async function ragIngest(
+  fusedDoc: Record<string, unknown>,
+  collection = 'legal_ai_default'
+): Promise<{
   document_id: string;
   chunks_stored: number;
   chunk_ids: string[];
 }> {
-  const response = await api.post('/api/v1/rag/ingest', fusedDoc);
+  const response = await api.post(`/api/v1/rag/ingest?collection=${encodeURIComponent(collection)}`, {
+    ...fusedDoc,
+    collection,
+  });
   if (response.status >= 400) {
     throw new Error(response.data?.detail || `RAG ingest failed with status ${response.status}`);
   }

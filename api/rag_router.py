@@ -57,14 +57,16 @@ def _get_pipeline() -> RAGPipeline:
     status_code=status.HTTP_201_CREATED,
     summary="Ingest a FusedDocument into the vector store",
 )
-async def ingest(body: dict) -> JSONResponse:
+async def ingest(body: dict, collection: str = "legal_ai_default") -> JSONResponse:
     try:
+        # If collection is passed in body, allow it
+        target_collection = body.get("collection") or collection
         fused_doc = FusedDocument.model_validate(body)
     except Exception as exc:
         raise HTTPException(status_code=422, detail=f"Invalid FusedDocument: {exc}") from exc
 
     try:
-        chunks = _get_pipeline().ingest(fused_doc)
+        chunks = _get_pipeline().ingest(fused_doc, collection=target_collection)
     except Exception as exc:
         logger.exception("Ingestion failed")
         raise HTTPException(status_code=500, detail=str(exc)) from exc
@@ -73,6 +75,7 @@ async def ingest(body: dict) -> JSONResponse:
         status_code=201,
         content={
             "document_id": fused_doc.document_id,
+            "collection": target_collection,
             "chunks_stored": len(chunks),
             "chunk_ids": [c.chunk_id for c in chunks],
         },
