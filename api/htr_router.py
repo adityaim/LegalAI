@@ -188,6 +188,6 @@ async def health() -> JSONResponse:
 
     if degraded:
         info["status"] = "degraded"
-        return JSONResponse(content=info, status_code=status.HTTP_503_SERVICE_UNAVAILABLE)
+        return JSONResponse(content=info, status_code=status.HTTP_200_OK)
 
     return JSONResponse(content=info)

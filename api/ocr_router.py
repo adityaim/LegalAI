@@ -198,9 +198,10 @@ async def health() -> JSONResponse:
 
     if degraded:
         status_info["status"] = "degraded"
+        # Return 200 with degraded flag so client dashboards can inspect module engines
         return JSONResponse(
             content=status_info,
-            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            status_code=status.HTTP_200_OK,
         )
 
     return JSONResponse(content=status_info)
