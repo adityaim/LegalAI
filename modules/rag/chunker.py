@@ -40,6 +40,16 @@ _TAG_TO_MODALITY: dict[str, str] = {
 
 _OPEN_TAG_RE  = re.compile(r"\[(OCR-DOCUMENT|HTR-HANDWRITING|ASR-VOICE|TYPED-INPUT)\]")
 _CLOSE_TAG_RE = re.compile(r"\[/(OCR-DOCUMENT|HTR-HANDWRITING|ASR-VOICE|TYPED-INPUT)\]")
+_MODALITY_TAG_RE = re.compile(r"\[(/?)(OCR-DOCUMENT|HTR-HANDWRITING|ASR-VOICE|TYPED-INPUT)\]")
+_MODALITY_SECTION_RE = re.compile(
+    r"\[(OCR-DOCUMENT|HTR-HANDWRITING|ASR-VOICE|TYPED-INPUT)\]\s*(.*?)\s*\[/\1\]",
+    re.DOTALL,
+)
+_SUBBLOCK_RE = re.compile(
+    r"(\[ATTACHED FILE:?[^\]]*\].*?\[/ATTACHED FILE\]"
+    r"|\[COURT HEARING(?: TRANSCRIPT)?:?[^\]]*\].*?\[/COURT HEARING(?: TRANSCRIPT)?\])",
+    re.DOTALL | re.IGNORECASE,
+)
 _REVIEW_RE    = re.compile(r"\[REVIEW\]")
 
 # Sentence boundary: end on . ! ? followed by whitespace or end-of-string
@@ -55,20 +65,53 @@ def _token_count(text: str) -> int:
 
 def _detect_modality_for_offset(text: str, char_offset: int) -> str:
     """
-    Walk through *text* up to *char_offset* tracking [TAG] / [/TAG] pairs.
-    Return the active modality tag at that position.
+    Walk through *text* up to *char_offset* tracking [TAG] / [/TAG] pairs
+    in chronological order. Return the active modality tag at that position.
     """
     active = "UNKNOWN"
-    for m in _OPEN_TAG_RE.finditer(text):
+    for m in _MODALITY_TAG_RE.finditer(text):
         if m.start() > char_offset:
             break
-        active = _TAG_TO_MODALITY.get(m.group(1), "UNKNOWN")
-    # If a close tag appears before offset, revert to UNKNOWN
-    for m in _CLOSE_TAG_RE.finditer(text):
-        if m.start() > char_offset:
-            break
-        active = "UNKNOWN"
+        is_close = bool(m.group(1))
+        active = "UNKNOWN" if is_close else _TAG_TO_MODALITY.get(m.group(2), "UNKNOWN")
     return active
+
+
+def _split_section_subblocks(section_text: str, min_chunk: int) -> list[str]:
+    """
+    Split a modality section into sub-blocks along [ATTACHED FILE: ...] and
+    [COURT HEARING: ...] boundaries so each file/hearing stays cleanly isolated.
+    """
+    parts = [p.strip() for p in _SUBBLOCK_RE.split(section_text) if p and p.strip()]
+    # Drop pure wrapper lines if they are isolated without payload
+    filtered: list[str] = []
+    for p in parts:
+        if p in {
+            "[CASE EVIDENTIARY DOCUMENTS & UPLOADED FILES]",
+            "[/CASE EVIDENTIARY DOCUMENTS & UPLOADED FILES]",
+            "[HEARING TRANSCRIPTS]",
+            "[/HEARING TRANSCRIPTS]",
+        }:
+            continue
+        # Strip leading/trailing outer container tags attached to subblocks
+        cleaned = re.sub(
+            r"^\[(?:CASE EVIDENTIARY DOCUMENTS & UPLOADED FILES|HEARING TRANSCRIPTS)\]\s*",
+            "",
+            p,
+            flags=re.IGNORECASE,
+        )
+        cleaned = re.sub(
+            r"\s*\[/(?:CASE EVIDENTIARY DOCUMENTS & UPLOADED FILES|HEARING TRANSCRIPTS)\]$",
+            "",
+            cleaned,
+            flags=re.IGNORECASE,
+        ).strip()
+        if cleaned:
+            filtered.append(cleaned)
+
+    if len(filtered) > 1 and all(_token_count(p) >= min_chunk for p in filtered):
+        return filtered
+    return [section_text.strip()] if section_text.strip() else []
 
 
 # ─── Chunker ──────────────────────────────────────────────────────────────────
@@ -117,26 +160,80 @@ class SentenceAwareChunker:
             return []
 
         cfg = self.config
-        sentences = _SENTENCE_RE.split(rag_text)
+
+        # Prefer modality-scoped chunking when fused_text has explicit [TAG]...[/TAG]
+        # sections matching rag_text so OCR, HTR, ASR, and TYPED stay separated.
+        sections = [
+            (_TAG_TO_MODALITY.get(m.group(1), "UNKNOWN"), m.group(2).strip())
+            for m in _MODALITY_SECTION_RE.finditer(fused_text)
+            if m.group(2).strip()
+        ]
+        if sections:
+            joined_norm = re.sub(r"\s+", " ", " ".join(s for _, s in sections)).strip()
+            rag_norm = re.sub(r"\s+", " ", rag_text).strip()
+            if joined_norm == rag_norm:
+                chunks: list[Chunk] = []
+                search_pos = 0
+                for modality, section_body in sections:
+                    subblocks = _split_section_subblocks(section_body, cfg.min_chunk)
+                    for sub_text in subblocks:
+                        sub_start = rag_text.find(sub_text[:30], search_pos)
+                        if sub_start == -1:
+                            sub_start = search_pos
+                        sub_chunks = self._chunk_plain_text(
+                            text=sub_text,
+                            document_id=document_id,
+                            start_chunk_index=len(chunks),
+                            base_offset=sub_start,
+                            fixed_modality=modality,
+                            fused_text=fused_text,
+                            rag_text=rag_text,
+                        )
+                        chunks.extend(sub_chunks)
+                        search_pos = max(search_pos, sub_start + len(sub_text))
+                if chunks:
+                    return chunks
+
+        return self._chunk_plain_text(
+            text=rag_text,
+            document_id=document_id,
+            start_chunk_index=0,
+            base_offset=0,
+            fixed_modality=None,
+            fused_text=fused_text,
+            rag_text=rag_text,
+        )
+
+    def _chunk_plain_text(
+        self,
+        text: str,
+        document_id: str,
+        start_chunk_index: int,
+        base_offset: int,
+        fixed_modality: str | None,
+        fused_text: str,
+        rag_text: str,
+    ) -> list[Chunk]:
+        cfg = self.config
+        sentences = _SENTENCE_RE.split(text)
         sentences = [s.strip() for s in sentences if s.strip()]
 
         chunks: list[Chunk] = []
         current_sentences: list[str] = []
         current_tokens = 0
-        start_char = 0
-        char_cursor = 0   # track position in rag_text
+        start_char = base_offset
 
-        sentence_positions: list[tuple[str, int]] = []  # (sentence, start_char_in_rag)
+        sentence_positions: list[tuple[str, int]] = []  # (sentence, start_char_in_text)
         pos = 0
         for sent in sentences:
-            idx = rag_text.find(sent, pos)
+            idx = text.find(sent, pos)
             if idx == -1:
                 idx = pos
-            sentence_positions.append((sent, idx))
+            sentence_positions.append((sent, base_offset + idx))
             pos = idx + len(sent)
 
         sent_idx = 0
-        chunk_index = 0
+        chunk_index = start_chunk_index
 
         while sent_idx < len(sentence_positions):
             sent, sent_start = sentence_positions[sent_idx]
@@ -147,9 +244,11 @@ class SentenceAwareChunker:
                 chunk_text = " ".join(current_sentences)
                 end_char = sent_start
 
-                # Determine source modality from midpoint of chunk in fused_text
-                mid_char = (start_char + end_char) // 2
-                modality = self._resolve_modality(fused_text, rag_text, mid_char)
+                if fixed_modality is not None:
+                    modality = fixed_modality
+                else:
+                    mid_char = (start_char + end_char) // 2
+                    modality = self._resolve_modality(fused_text, rag_text, mid_char)
 
                 if _token_count(chunk_text) >= cfg.min_chunk:
                     chunks.append(Chunk(
@@ -175,9 +274,9 @@ class SentenceAwareChunker:
 
                 current_sentences = overlap_sents
                 current_tokens = overlap_tokens
-                # Recalculate start_char for the overlap region
-                if overlap_sents and overlap_sents[0] in rag_text:
-                    start_char = rag_text.find(overlap_sents[0], max(0, start_char - 1))
+                if overlap_sents and overlap_sents[0] in text:
+                    rel_pos = text.find(overlap_sents[0], max(0, start_char - base_offset - 1))
+                    start_char = base_offset + (rel_pos if rel_pos != -1 else 0)
                 else:
                     start_char = sent_start
 
@@ -188,10 +287,13 @@ class SentenceAwareChunker:
         # Flush remaining
         if current_sentences:
             chunk_text = " ".join(current_sentences)
+            end_char = base_offset + len(text)
             if _token_count(chunk_text) >= cfg.min_chunk:
-                end_char = len(rag_text)
-                mid_char = (start_char + end_char) // 2
-                modality = self._resolve_modality(fused_text, rag_text, mid_char)
+                if fixed_modality is not None:
+                    modality = fixed_modality
+                else:
+                    mid_char = (start_char + end_char) // 2
+                    modality = self._resolve_modality(fused_text, rag_text, mid_char)
                 chunks.append(Chunk(
                     document_id=document_id,
                     source_modality=modality,
@@ -205,7 +307,7 @@ class SentenceAwareChunker:
                 # Merge tiny tail into last chunk
                 chunks[-1] = chunks[-1].model_copy(update={
                     "text": chunks[-1].text + " " + chunk_text,
-                    "end_char": len(rag_text),
+                    "end_char": end_char,
                     "has_review_flag": chunks[-1].has_review_flag or bool(_REVIEW_RE.search(chunk_text)),
                 })
 

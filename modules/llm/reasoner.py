@@ -192,7 +192,7 @@ class LegalReasoner:
             language=query.language,
             detected_intent=query.detected_intent,
             processing_time_s=round(elapsed, 4),
-            llm_engine=self.engine.engine_name,
+            llm_engine=llm_response.engine_name or self.engine.engine_name,
         )
 
         logger.info(

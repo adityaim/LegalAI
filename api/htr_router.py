@@ -24,17 +24,57 @@ from __future__ import annotations
 
 import logging
 import tempfile
+import threading
 from pathlib import Path
 
 from fastapi import APIRouter, File, HTTPException, Query, UploadFile, status
 from fastapi.responses import JSONResponse
+from starlette.concurrency import run_in_threadpool
 
 from modules.htr import HandwritingReader, HTRResult
-from modules.htr.reader import ReaderConfig
+from modules.htr.reader import ReaderConfig, SUPPORTED_IMAGE_EXTS, SUPPORTED_PDF_EXTS
 
 logger = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/api/v1/htr", tags=["HTR"])
+
+# ─── Reader cache & inference locks ──────────────────────────────────────────
+
+_reader_cache: dict[tuple[str, str, str, bool], HandwritingReader] = {}
+_reader_locks: dict[tuple[str, str, str, bool], threading.Lock] = {}
+_cache_lock = threading.Lock()
+
+
+def get_cached_reader(
+    lang: str,
+    segmenter: str,
+    trocr_variant: str,
+    spellcheck: bool,
+) -> tuple[HandwritingReader, threading.Lock]:
+    """Return a cached (HandwritingReader, lock) keyed by config to avoid reloading weights."""
+    key = (lang, segmenter, trocr_variant, spellcheck)
+    with _cache_lock:
+        reader = _reader_cache.get(key)
+        if reader is None:
+            config = ReaderConfig(
+                language=lang,
+                segmenter_engine=segmenter,       # type: ignore[arg-type]
+                trocr_variant=trocr_variant,      # type: ignore[arg-type]
+                enable_spellcheck=spellcheck,
+            )
+            reader = HandwritingReader(config=config)
+            _reader_cache[key] = reader
+            _reader_locks[key] = threading.Lock()
+        return reader, _reader_locks[key]
+
+
+def _run_reader_sync(
+    reader: HandwritingReader,
+    lock: threading.Lock,
+    path: Path,
+) -> HTRResult:
+    with lock:
+        return reader.process(path)
 
 # ─── Allowed MIME types ──────────────────────────────────────────────────────
 
@@ -94,16 +134,18 @@ async def process_document(
             detail=f"File too large (max {MAX_UPLOAD_BYTES // 1_048_576} MB)",
         )
 
+    filename = file.filename or "upload.png"
+    suffix = Path(filename).suffix.lower() or ".png"
+
     # ── Validate content type ──────────────────────────────────────────────
-    content_type = (file.content_type or "").split(";")[0].strip()
-    if content_type not in ALLOWED_CONTENT_TYPES:
+    content_type = (file.content_type or "").split(";")[0].strip().lower()
+    if content_type not in ALLOWED_CONTENT_TYPES and not (
+        not content_type and suffix in (SUPPORTED_IMAGE_EXTS | SUPPORTED_PDF_EXTS)
+    ):
         raise HTTPException(
             status_code=status.HTTP_415_UNSUPPORTED_MEDIA_TYPE,
             detail=f"Unsupported media type '{content_type}'",
         )
-
-    filename = file.filename or "upload.png"
-    suffix = Path(filename).suffix.lower() or ".png"
 
     # ── Write temp file ────────────────────────────────────────────────────
     with tempfile.NamedTemporaryFile(suffix=suffix, delete=False) as tmp:
@@ -111,14 +153,13 @@ async def process_document(
         tmp_path = Path(tmp.name)
 
     try:
-        config = ReaderConfig(
-            language=lang,
-            segmenter_engine=segmenter,       # type: ignore[arg-type]
-            trocr_variant=trocr_variant,      # type: ignore[arg-type]
-            enable_spellcheck=spellcheck,
+        reader, lock = get_cached_reader(
+            lang=lang,
+            segmenter=segmenter,
+            trocr_variant=trocr_variant,
+            spellcheck=spellcheck,
         )
-        reader = HandwritingReader(config=config)
-        result: HTRResult = reader.process(tmp_path)
+        result: HTRResult = await run_in_threadpool(_run_reader_sync, reader, lock, tmp_path)
 
     except FileNotFoundError as exc:
         raise HTTPException(

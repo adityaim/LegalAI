@@ -46,7 +46,7 @@ class PipelineConfig:
     collection: str = "legal_ai_default"
     chunk_size: int = 512
     chunk_overlap: int = 64
-    min_chunk_tokens: int = 32
+    min_chunk_tokens: int = 1
     default_top_k: int = 5
     use_mmr: bool = True
     mmr_lambda: float = 0.5

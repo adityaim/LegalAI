@@ -55,7 +55,7 @@ class FuseRequest(BaseModel):
     typed_text:  str  | None = None
 
     enable_deduplication: bool = True
-    min_block_chars: int = 3
+    min_block_chars: int = 1
 
     @model_validator(mode="after")
     def at_least_one_input(self) -> "FuseRequest":

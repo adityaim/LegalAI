@@ -218,3 +218,148 @@ class TestLegalReasoner:
         restored = LegalAnswer.model_validate(data)
         assert restored.answer_id == ans.answer_id
         assert restored.llm_engine == "mock"
+
+    def test_attached_document_context_used_for_specific_and_summary_queries(self):
+        fused_text = (
+            "[OCR-DOCUMENT]\n"
+            "[ATTACHED FILE: rent_notice.png]\n"
+            "Document Type: document\n"
+            "Content:\n"
+            "Notice demands arrears of Rs 85000 for March 2026 within 15 days.\n"
+            "[/ATTACHED FILE]\n"
+            "[/OCR-DOCUMENT]"
+        )
+        r = LegalReasoner()
+        specific = r.reason(self.make_query(
+            query="What amount is demanded in the uploaded image?",
+            fused_document_text=fused_text,
+            retrieval_context=SAMPLE_CONTEXT,
+        ))
+        assert "85000" in specific.answer_text
+        assert "rent_notice.png" in specific.answer_text
+
+        summary = r.reason(self.make_query(
+            query="Summarize the uploaded document",
+            fused_document_text=fused_text,
+            retrieval_context=SAMPLE_CONTEXT,
+        ))
+        assert "85000" in summary.answer_text
+        assert "rent_notice.png" in summary.answer_text
+
+    def test_court_hearing_transcript_used_for_specific_and_summary_queries(self):
+        fused_text = (
+            "[ASR-VOICE]\n"
+            "[COURT HEARING: Cross Examination (2026-04-12)]\n"
+            "Duration: 95s\n"
+            "Transcript:\n"
+            "Witness Ramesh admitted receiving the statutory notice on 14 February 2026.\n"
+            "[/COURT HEARING]\n"
+            "[/ASR-VOICE]"
+        )
+        r = LegalReasoner()
+        specific = r.reason(self.make_query(
+            query="What did witness Ramesh admit during the hearing?",
+            fused_document_text=fused_text,
+            retrieval_context=SAMPLE_CONTEXT,
+        ))
+        assert "Ramesh" in specific.answer_text
+        assert "14 February 2026" in specific.answer_text
+
+        summary = r.reason(self.make_query(
+            query="Summarize the recorded court hearing",
+            fused_document_text=fused_text,
+            retrieval_context=SAMPLE_CONTEXT,
+        ))
+        assert "Ramesh" in summary.answer_text
+        assert "Cross Examination" in summary.answer_text
+
+    def test_comparative_and_multi_file_multi_hearing_queries(self):
+        fused_text = (
+            "[OCR-DOCUMENT]\n"
+            "[ATTACHED FILE: notice_1.pdf]\nDocument Type: document\nContent:\n"
+            "Notice demands Rs 85000 for March 2026.\n[/ATTACHED FILE]\n\n"
+            "[ATTACHED FILE: ledger_2.png]\nDocument Type: document\nContent:\n"
+            "Ledger reflects payment of Rs 20000 on 10 March 2026.\n[/ATTACHED FILE]\n"
+            "[/OCR-DOCUMENT]\n\n"
+            "[ASR-VOICE]\n"
+            "[COURT HEARING: Hearing 1 (2026-04-01)]\nDuration: 60s\nTranscript:\n"
+            "Landlord claimed full Rs 85000 remains unpaid.\n[/COURT HEARING]\n\n"
+            "[COURT HEARING: Hearing 2 (2026-04-12)]\nDuration: 95.5s\nTranscript:\n"
+            "Tenant produced receipt for Rs 20000 partial payment.\n[/COURT HEARING]\n"
+            "[/ASR-VOICE]"
+        )
+        ctx = (
+            "[CONTEXT]\n\n"
+            "[1] source=OCR score=0.900\n"
+            "[ATTACHED FILE: notice_1.pdf] Notice demands Rs 85000 for March 2026.\n\n"
+            "[2] source=ASR score=0.880\n"
+            "[COURT HEARING: Hearing 2 (2026-04-12)] Tenant produced receipt for Rs 20000 partial payment.\n\n"
+            "[/CONTEXT]"
+        )
+        r = LegalReasoner()
+        cmp_ans = r.reason(self.make_query(
+            query="Compare notice_1.pdf and ledger_2.png with Hearing 1 and Hearing 2.",
+            fused_document_text=fused_text,
+            retrieval_context=ctx,
+        ))
+        assert "notice_1.pdf" in cmp_ans.answer_text
+        assert "ledger_2.png" in cmp_ans.answer_text
+        assert "Hearing 1" in cmp_ans.answer_text
+        assert "Hearing 2" in cmp_ans.answer_text
+        assert {c.source_modality for c in cmp_ans.citations} == {"OCR", "ASR"}
+
+        case_sum = r.reason(self.make_query(
+            query="Summarize the case",
+            fused_document_text=fused_text,
+            retrieval_context=ctx,
+        ))
+        assert "notice_1.pdf" in case_sum.answer_text
+        assert "Hearing 2" in case_sum.answer_text
+
+    def test_gemini_engine_receives_multi_file_and_hearing_prompt_and_503_fallback(self):
+        from types import SimpleNamespace
+        from unittest.mock import MagicMock
+        from modules.llm.engines.gemini_engine import GeminiEngine
+
+        fused_text = (
+            "[OCR-DOCUMENT]\n[ATTACHED FILE: notice_1.pdf]\nContent:\nDemand Rs 85000.\n[/ATTACHED FILE]\n[/OCR-DOCUMENT]\n\n"
+            "[ASR-VOICE]\n[COURT HEARING: Hearing 1 (2026-04-01)]\nTranscript:\nWitness confirmed notice.\n[/COURT HEARING]\n[/ASR-VOICE]"
+        )
+        ctx = "[CONTEXT]\n\n[1] source=OCR score=0.9\nDemand Rs 85000.\n\n[2] source=ASR score=0.8\nWitness confirmed notice.\n\n[/CONTEXT]"
+
+        captured = {}
+        fake_client = MagicMock()
+
+        def fake_generate_content(**kwargs):
+            captured.update(kwargs)
+            return SimpleNamespace(
+                text="Notice demands Rs 85000 [1], and witness confirmed notice [2].",
+                usage_metadata=SimpleNamespace(total_token_count=42),
+            )
+
+        fake_client.models.generate_content.side_effect = fake_generate_content
+        engine = GeminiEngine(api_key="test-key")
+        engine._client = fake_client
+
+        reasoner = LegalReasoner(engine=engine)
+        ans = reasoner.reason(self.make_query(
+            query="Compare notice_1.pdf and Hearing 1.",
+            fused_document_text=fused_text,
+            retrieval_context=ctx,
+        ))
+        assert "notice_1.pdf" in captured["contents"]
+        assert "Hearing 1" in captured["contents"]
+        assert "[CONTEXT]" in captured["contents"]
+        assert "MULTI-SOURCE & COMPARATIVE" in captured["config"].system_instruction
+        assert {c.source_modality for c in ans.citations} == {"OCR", "ASR"}
+
+        # Verify 503 UNAVAILABLE falls back gracefully to MockLLMEngine using the same case context
+        fake_client.models.generate_content.side_effect = RuntimeError("503 UNAVAILABLE high demand")
+        fallback_ans = reasoner.reason(self.make_query(
+            query="Compare notice_1.pdf and Hearing 1.",
+            fused_document_text=fused_text,
+            retrieval_context=ctx,
+        ))
+        assert "fallback(mock)" in fallback_ans.llm_engine
+        assert "notice_1.pdf" in fallback_ans.answer_text
+        assert "Hearing 1" in fallback_ans.answer_text

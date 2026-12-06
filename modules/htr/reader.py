@@ -84,14 +84,20 @@ class ReaderConfig:
     # TrOCR model variant: "base" | "large" | "small"
     trocr_variant: Literal["base", "large", "small"] = "base"
 
-    # Compute device for TrOCR: "cpu" | "cuda"
-    device: str = "cpu"
+    # Compute device for TrOCR: "auto" | "cpu" | "cuda"
+    device: str = "auto"
 
     # Enable SymSpell spell correction
     enable_spellcheck: bool = True
 
     # Minimum region area to process (px²)
     min_region_area: int = 400
+
+    # Maximum regions per page (caps CPU inference time)
+    max_regions: int = 20
+
+    # Downscale oversized pages beyond this dimension before denoising/segmentation
+    max_image_dim: int = 2200
 
 
 # ─── TrOCR model name map ─────────────────────────────────────────────────────
@@ -132,6 +138,7 @@ class HandwritingReader:
             engine=self.config.segmenter_engine,
             yolov8_model_path=self.config.yolov8_model_path,
             min_region_area=self.config.min_region_area,
+            max_regions=self.config.max_regions,
         )
         self._segmenter = HandwritingSegmenter(seg_cfg)
 
@@ -186,6 +193,18 @@ class HandwritingReader:
             else:
                 bgr = self._load_image(path)
 
+        # ── Downscale oversized images before expensive denoising ──────────
+        max_dim = self.config.max_image_dim
+        if max_dim > 0 and max(bgr.shape[:2]) > max_dim:
+            import cv2
+            bh, bw = bgr.shape[:2]
+            scale = max_dim / float(max(bh, bw))
+            bgr = cv2.resize(
+                bgr,
+                (max(1, int(bw * scale)), max(1, int(bh * scale))),
+                interpolation=cv2.INTER_AREA,
+            )
+
         # ── Pre-process ────────────────────────────────────────────────────
         clean = preprocess_page(bgr, dpi=300)
         h, w = clean.shape[:2]
@@ -194,43 +213,46 @@ class HandwritingReader:
         raw_regions = self._segmenter.detect(clean)
         logger.info("Segmenter found %d handwriting candidates", len(raw_regions))
 
-        # ── Recognise each region ──────────────────────────────────────────
-        htr_regions: list[HTRRegion] = []
+        # ── Recognise regions (batched when engine supports it) ────────────
+        valid_pairs: list[tuple[object, np.ndarray]] = []
         for seg_region in raw_regions:
             crop = seg_region.crop(clean)
             if crop.size == 0 or crop.shape[0] < 10 or crop.shape[1] < 10:
                 continue
+            valid_pairs.append((seg_region, crop))
 
+        htr_regions: list[HTRRegion] = []
+        if valid_pairs:
             engine = self._get_engine(self.config.language)
-            recognition: RegionRecognition = engine.recognize(
-                crop, lang=self.config.language
-            )
+            crops = [c for _, c in valid_pairs]
+            recognitions = engine.recognize_batch(crops, lang=self.config.language)
+            engine_tag = self._engine_tag(engine)
 
-            if recognition.is_empty():
-                # Include as a flagged empty region rather than silently dropping
-                recognition = RegionRecognition(
-                    text="", confidence=0.0, language=self.config.language
+            for (seg_region, _), recognition in zip(valid_pairs, recognitions):
+                if recognition.is_empty():
+                    # Include as a flagged empty region rather than silently dropping
+                    recognition = RegionRecognition(
+                        text="", confidence=0.0, language=self.config.language
+                    )
+
+                bbox = BoundingBox(
+                    x0=float(seg_region.x0),
+                    y0=float(seg_region.y0),
+                    x1=float(seg_region.x1),
+                    y1=float(seg_region.y1),
+                    page=1,
                 )
 
-            bbox = BoundingBox(
-                x0=float(seg_region.x0),
-                y0=float(seg_region.y0),
-                x1=float(seg_region.x1),
-                y1=float(seg_region.y1),
-                page=1,
-            )
-
-            engine_tag = self._engine_tag(engine)
-            htr_regions.append(HTRRegion(
-                page=1,
-                type=seg_region.hw_type,
-                text=recognition.text,
-                confidence=recognition.confidence,
-                bbox=bbox,
-                review_required=False,  # model_validator will auto-set
-                htr_engine=engine_tag,
-                language=recognition.language,
-            ))
+                htr_regions.append(HTRRegion(
+                    page=1,
+                    type=seg_region.hw_type,
+                    text=recognition.text,
+                    confidence=recognition.confidence,
+                    bbox=bbox,
+                    review_required=False,  # model_validator will auto-set
+                    htr_engine=engine_tag,
+                    language=recognition.language,
+                ))
 
         # ── Post-process ───────────────────────────────────────────────────
         htr_regions = self._postprocessor.process_regions(htr_regions)

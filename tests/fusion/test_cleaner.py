@@ -178,3 +178,42 @@ class TestDeduplicateCrossModality:
         result = deduplicate_cross_modality(blocks)
         assert s1 in result[0]
         assert s2 in result[1]
+
+    def test_clean_text_preserves_filenames_and_decimals(self):
+        text = (
+            "[ATTACHED FILE: Statutory_Demand_Notice_Sec138.pdf]\n"
+            "Document Type: document\n"
+            "Content:\n"
+            "Claim amount is Rs 1.2 Crore in rent_notice.png under Sec.138.\n"
+            "[/ATTACHED FILE]"
+        )
+        cleaned = clean_text(text)
+        assert "[ATTACHED FILE: Statutory_Demand_Notice_Sec138.pdf]" in cleaned
+        assert "Rs 1.2 Crore" in cleaned
+        assert "rent_notice.png" in cleaned
+        assert "Section 138" in cleaned
+
+    def test_dedup_preserves_multiline_tags_and_brief_lines(self):
+        ocr_text = (
+            "[ATTACHED FILE: notice.pdf]\n"
+            "Document Type: document\n"
+            "Content:\n"
+            "First sentence ends here.\n"
+            "[/ATTACHED FILE]"
+        )
+        asr_text = (
+            "[COURT HEARING: Hearing 1 (2025-01-01)]\n"
+            "Duration: 45s\n"
+            "Transcript:\n"
+            "Hearing sentence ends here.\n"
+            "[/COURT HEARING]"
+        )
+        typed = (
+            "Case No: CC/100/2025\n"
+            "Facts: Short fact.\n"
+            "Relief Sought: Compensation."
+        )
+        result = deduplicate_cross_modality([("OCR", ocr_text), ("ASR", asr_text), ("TYPED", typed)])
+        assert "First sentence ends here.\n[/ATTACHED FILE]" in result[0]
+        assert "Hearing sentence ends here.\n[/COURT HEARING]" in result[1]
+        assert "Facts: Short fact.\nRelief Sought: Compensation." in result[2]

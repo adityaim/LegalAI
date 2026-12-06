@@ -41,10 +41,15 @@ _REVIEW_RE = re.compile(r"\[REVIEW\](.*?)\[/REVIEW\]", re.DOTALL)
 
 # Patterns for legal punctuation normalisation
 _LEGAL_NORM: list[tuple[re.Pattern, str]] = [
-    # Multiple spaces between legal terms
-    (re.compile(r"(?<=\w)\.(?=\w)"), ". "),          # "Section.138" → "Section. 138"
-    # Comma after section: "Section138," → "Section 138,"
-    (re.compile(r"\b(Section|S\.?|Sec\.?)\s*(\d+)\b", re.IGNORECASE), r"Section \2"),
+    # Missing space after period before capitalized word or section number (avoid decimals & file extensions)
+    (
+        re.compile(
+            r"(?<=[A-Za-z])\.(?!(?:PDF|PNG|JPE?G|TIFF?|WEBP|BMP|DOCX?|TXT|MD|CSV|JSON|WAV|MP3|M4A|FLAC|OGG|WEBM|AAC|OPUS)\b)(?=[A-Z0-9])"
+        ),
+        ". ",
+    ),
+    # Normalise Section abbreviations: "Sec.10", "S. 138", "section 138" → "Section <num>"
+    (re.compile(r"\b(?:Section\s*|Sec\.?\s*|S\.\s*|S\s+)(\d+)\b", re.IGNORECASE), r"Section \1"),
     # Smart quotes → ASCII
     (re.compile(r"[\u2018\u2019]"), "'"),
     (re.compile(r"[\u201c\u201d]"), '"'),
@@ -56,6 +61,17 @@ _LEGAL_NORM: list[tuple[re.Pattern, str]] = [
     (re.compile(r"\u00a0"), " "),
 ]
 
+_STRUCTURAL_LINE_RE = re.compile(
+    r"^\s*(?:"
+    r"\[/?(?:ATTACHED FILE|COURT HEARING(?: TRANSCRIPT)?|CASE EVIDENTIARY DOCUMENTS[^]]*|HEARING TRANSCRIPTS|CASE BRIEF|CASE)(?::[^\]]*)?\]"
+    r"|Document Type:\s*.*"
+    r"|Content:\s*"
+    r"|Transcript:\s*"
+    r"|Duration:\s*[\d.]+s\s*"
+    r")\s*$",
+    re.IGNORECASE,
+)
+
 
 # ─── Core text cleaner ────────────────────────────────────────────────────────
 
@@ -66,7 +82,7 @@ def clean_text(text: str) -> str:
     Steps:
       1. NFKC Unicode normalisation
       2. Remove control characters (keep \\n \\t)
-      3. Legal punctuation normalisation
+      3. Legal punctuation normalisation (preserving structured attachment/hearing header lines)
       4. Collapse whitespace (multiple spaces → one; 3+ newlines → 2)
       5. Strip leading/trailing whitespace
     """
@@ -78,10 +94,18 @@ def clean_text(text: str) -> str:
 
     # 2. Remove control chars (keep newline \x0a and tab \x09)
     text = re.sub(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]", "", text)
+    text = text.replace("\r\n", "\n").replace("\r", "\n")
 
-    # 3. Legal punctuation normalisation
-    for pattern, replacement in _LEGAL_NORM:
-        text = pattern.sub(replacement, text)
+    # 3. Legal punctuation normalisation per line, preserving structured wrapper lines verbatim
+    norm_lines: list[str] = []
+    for line in text.split("\n"):
+        if _STRUCTURAL_LINE_RE.match(line):
+            norm_lines.append(re.sub(r"[ \t]+", " ", line).strip())
+            continue
+        for pattern, replacement in _LEGAL_NORM:
+            line = pattern.sub(replacement, line)
+        norm_lines.append(line)
+    text = "\n".join(norm_lines)
 
     # 4. Whitespace normalisation
     text = re.sub(r"[ \t]+", " ", text)         # multiple spaces → one
@@ -139,6 +163,9 @@ def deduplicate_cross_modality(blocks: list[tuple[str, str]]) -> list[str]:
     """
     Remove near-duplicate sentences that appear across multiple modalities.
 
+    Processes line-by-line so line breaks and structural tags such as
+    [ATTACHED FILE: ...] / [COURT HEARING: ...] are never collapsed or dropped.
+
     Parameters
     ----------
     blocks : list of (source_tag, text)
@@ -154,22 +181,47 @@ def deduplicate_cross_modality(blocks: list[tuple[str, str]]) -> list[str]:
     result: list[str] = []
 
     for _source, text in blocks:
-        sentences = _split_sentences(text)
-        kept: list[str] = []
-        for sent in sentences:
-            tok = _sentence_tokens(sent)
-            if not tok:
-                kept.append(sent)
+        if not text:
+            result.append("")
+            continue
+
+        kept_lines: list[str] = []
+        for raw_line in text.split("\n"):
+            stripped_line = raw_line.strip()
+            if not stripped_line:
+                # Preserve single blank line separators between non-empty lines
+                if kept_lines and kept_lines[-1] != "":
+                    kept_lines.append("")
                 continue
-            # Check against all previously emitted sentences
-            is_dup = any(
-                _jaccard(tok, seen) >= _DEDUP_THRESHOLD
-                for seen in seen_tokens
-            )
-            if not is_dup:
-                kept.append(sent)
-                seen_tokens.append(tok)
-            # If duplicate: silently drop the sentence
-        result.append(" ".join(kept))
+
+            if _STRUCTURAL_LINE_RE.match(stripped_line):
+                kept_lines.append(stripped_line)
+                continue
+
+            sentences = _split_sentences(stripped_line)
+            kept_sents: list[str] = []
+            for sent in sentences:
+                tok = _sentence_tokens(sent)
+                if not tok:
+                    kept_sents.append(sent)
+                    continue
+                is_dup = any(
+                    _jaccard(tok, seen) >= _DEDUP_THRESHOLD
+                    for seen in seen_tokens
+                )
+                if not is_dup:
+                    kept_sents.append(sent)
+                    seen_tokens.append(tok)
+
+            if kept_sents:
+                kept_lines.append(" ".join(kept_sents))
+
+        # Trim leading/trailing blank lines
+        while kept_lines and kept_lines[0] == "":
+            kept_lines.pop(0)
+        while kept_lines and kept_lines[-1] == "":
+            kept_lines.pop()
+
+        result.append("\n".join(kept_lines))
 
     return result

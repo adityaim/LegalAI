@@ -79,6 +79,19 @@ class HTREngine(ABC):
             Recognised text, confidence (0–100), and detected language.
         """
 
+    def recognize_batch(
+        self,
+        images: list[np.ndarray],
+        lang: str = "en",
+    ) -> list[RegionRecognition]:
+        """
+        Perform HTR on a list of handwritten region crops.
+
+        Default implementation calls :meth:`recognize` per crop; subclasses
+        with GPU/batched neural models (e.g. TrOCR) may override for speed.
+        """
+        return [self.recognize(img, lang=lang) for img in images]
+
     @property
     @abstractmethod
     def engine_name(self) -> str:

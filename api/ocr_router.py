@@ -37,7 +37,8 @@ from fastapi import APIRouter, File, HTTPException, Query, UploadFile, status
 from fastapi.responses import JSONResponse
 
 from modules.ocr import OCRDocumentReader, OCRResult, ReaderConfig
-from modules.ocr.schema import OCRBlock
+from modules.ocr.postprocessor import LegalTextPostprocessor
+from modules.ocr.schema import DocumentMetadata, OCRBlock
 
 logger = logging.getLogger(__name__)
 
@@ -55,8 +56,18 @@ ALLOWED_CONTENT_TYPES = {
     "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
     "application/msword",
     "text/plain",
+    "text/markdown",
+    "text/x-markdown",
+    "text/csv",
+    "application/json",
     # Some clients send generic binary
     "application/octet-stream",
+}
+
+TEXT_EXTENSIONS = {".txt", ".md", ".csv", ".json"}
+DOCX_EXTENSIONS = {".docx", ".doc"}
+KNOWN_EXTENSIONS = TEXT_EXTENSIONS | DOCX_EXTENSIONS | {
+    ".pdf", ".jpg", ".jpeg", ".png", ".tiff", ".tif", ".webp", ".bmp",
 }
 
 # Max upload: 50 MB
@@ -102,9 +113,15 @@ async def process_document(
             detail=f"File too large (max {MAX_UPLOAD_BYTES // 1_048_576} MB)",
         )
 
+    # ── Determine file extension ───────────────────────────────────────────
+    filename = file.filename or "upload.pdf"
+    suffix = Path(filename).suffix.lower() or ".pdf"
+
     # ── Validate content type ──────────────────────────────────────────────
-    content_type = (file.content_type or "").split(";")[0].strip()
-    if content_type not in ALLOWED_CONTENT_TYPES:
+    content_type = (file.content_type or "").split(";")[0].strip().lower()
+    if content_type not in ALLOWED_CONTENT_TYPES and not (
+        not content_type and suffix in KNOWN_EXTENSIONS
+    ):
         raise HTTPException(
             status_code=status.HTTP_415_UNSUPPORTED_MEDIA_TYPE,
             detail=(
@@ -113,76 +130,100 @@ async def process_document(
             ),
         )
 
-    # ── Determine file extension ───────────────────────────────────────────
-    filename = file.filename or "upload.pdf"
-    suffix = Path(filename).suffix.lower() or ".pdf"
-
     # ── Write to temp file ────────────────────────────────────────────────
     with tempfile.NamedTemporaryFile(suffix=suffix, delete=False) as tmp:
         tmp.write(contents)
         tmp_path = Path(tmp.name)
 
-    # ── Handle plain text or Word documents directly ───────────────────────
-    if suffix in (".docx", ".doc"):
-        try:
-            import docx
-            doc = docx.Document(tmp_path)
-            extracted_text = "\n".join(p.text for p in doc.paragraphs if p.text.strip())
-            result = OCRResult(
-                document_id=str(uuid.uuid4()),
-                source="OCR",
-                language=lang.split("+")[0],
-                pages=max(1, len(doc.paragraphs) // 15),
-                full_text=extracted_text,
-                blocks=[
-                    OCRBlock(
-                        block_id=f"docx-{i}",
-                        page=1,
-                        text=p.text.strip(),
-                        confidence=98.0,
-                        x0=0, y0=0, x1=100, y1=100,
-                        type="body",
-                    )
-                    for i, p in enumerate(doc.paragraphs) if p.text.strip()
-                ],
-                metadata={},
-                processing_time_s=0.05,
-            )
-            return JSONResponse(content=result.model_dump())
-        except Exception as exc:
-            logger.warning("DOCX extraction failed, falling back to OCR: %s", exc)
-        finally:
-            tmp_path.unlink(missing_ok=True)
-
-    if suffix in (".txt", ".md", ".csv", ".json"):
-        try:
-            extracted_text = contents.decode("utf-8", errors="replace")
-            result = OCRResult(
-                document_id=str(uuid.uuid4()),
-                source="OCR",
-                language=lang.split("+")[0],
-                pages=1,
-                full_text=extracted_text,
-                blocks=[
-                    OCRBlock(
-                        block_id="txt-1",
-                        page=1,
-                        text=extracted_text,
-                        confidence=99.0,
-                        x0=0, y0=0, x1=100, y1=100,
-                        type="body",
-                    )
-                ],
-                metadata={},
-                processing_time_s=0.01,
-            )
-            return JSONResponse(content=result.model_dump())
-        except Exception as exc:
-            logger.warning("Text extraction failed: %s", exc)
-        finally:
-            tmp_path.unlink(missing_ok=True)
-
     try:
+        # ── Handle plain text or Word documents directly ───────────────────
+        if suffix in DOCX_EXTENSIONS:
+            try:
+                import docx
+                doc = docx.Document(tmp_path)
+                text_parts: list[str] = [
+                    p.text.strip() for p in doc.paragraphs if p.text and p.text.strip()
+                ]
+                for table in doc.tables:
+                    for row in table.rows:
+                        cells = [c.text.strip() for c in row.cells if c.text and c.text.strip()]
+                        if cells:
+                            text_parts.append(" | ".join(cells))
+                extracted_text = "\n".join(text_parts)
+                metadata = (
+                    LegalTextPostprocessor().extract_metadata(extracted_text)
+                    if extracted_text
+                    else DocumentMetadata()
+                )
+                result = OCRResult(
+                    document_id=str(uuid.uuid4()),
+                    source="OCR",
+                    language=lang.split("+")[0],
+                    pages=max(1, len(text_parts) // 15 or 1),
+                    full_text=extracted_text,
+                    blocks=[
+                        OCRBlock(
+                            page=1,
+                            type="body",
+                            text=part,
+                            confidence=98.0,
+                            bbox=None,
+                            ocr_engine="unknown",
+                        )
+                        for part in text_parts
+                    ],
+                    metadata=metadata,
+                    processing_time_s=0.05,
+                )
+                return JSONResponse(content=result.model_dump())
+            except Exception as exc:
+                logger.warning("DOCX extraction failed for %s: %s", filename, exc)
+                raise HTTPException(
+                    status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                    detail=f"Failed to extract text from Word document '{filename}': {exc}",
+                ) from exc
+
+        if suffix in TEXT_EXTENSIONS:
+            try:
+                extracted_text = contents.decode("utf-8-sig", errors="replace").replace("\r\n", "\n")
+                stripped = extracted_text.strip()
+                metadata = (
+                    LegalTextPostprocessor().extract_metadata(extracted_text)
+                    if stripped
+                    else DocumentMetadata()
+                )
+                blocks = (
+                    [
+                        OCRBlock(
+                            page=1,
+                            type="body",
+                            text=stripped,
+                            confidence=99.0,
+                            bbox=None,
+                            ocr_engine="unknown",
+                        )
+                    ]
+                    if stripped
+                    else []
+                )
+                result = OCRResult(
+                    document_id=str(uuid.uuid4()),
+                    source="OCR",
+                    language=lang.split("+")[0],
+                    pages=1,
+                    full_text=extracted_text,
+                    blocks=blocks,
+                    metadata=metadata,
+                    processing_time_s=0.01,
+                )
+                return JSONResponse(content=result.model_dump())
+            except Exception as exc:
+                logger.warning("Text extraction failed for %s: %s", filename, exc)
+                raise HTTPException(
+                    status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                    detail=f"Failed to extract text from '{filename}': {exc}",
+                ) from exc
+
         # ── Configure and run reader ───────────────────────────────────────
         config = ReaderConfig(
             language=lang.split("+")[0],   # primary language
@@ -190,8 +231,10 @@ async def process_document(
             layout_engine=layout_engine,   # type: ignore[arg-type]
         )
         reader = OCRDocumentReader(config=config)
-        result: OCRResult = reader.process(tmp_path)
+        result = reader.process(tmp_path)
 
+    except HTTPException:
+        raise
     except FileNotFoundError as exc:
         raise HTTPException(status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
                             detail=str(exc)) from exc

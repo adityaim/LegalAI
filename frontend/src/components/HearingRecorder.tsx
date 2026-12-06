@@ -6,7 +6,7 @@ import type { CaseHearing } from '../types';
 
 interface HearingRecorderProps {
   caseId: string;
-  onHearingRecorded: (hearing: CaseHearing) => void;
+  onHearingRecorded: (hearing: CaseHearing, recordedCaseId?: string) => void;
   onCancel: () => void;
 }
 
@@ -22,22 +22,36 @@ export default function HearingRecorder({
   const [error, setError] = useState<string | null>(null);
 
   const mediaRecorderRef = useRef<MediaRecorder | null>(null);
+  const streamRef = useRef<MediaStream | null>(null);
   const audioChunksRef = useRef<Blob[]>([]);
   const timerRef = useRef<number | null>(null);
+  const recordingStartMsRef = useRef<number>(0);
+  const isUnmountedRef = useRef<boolean>(false);
 
   useEffect(() => {
+    isUnmountedRef.current = false;
     return () => {
+      isUnmountedRef.current = true;
       if (timerRef.current) clearInterval(timerRef.current);
-      if (mediaRecorderRef.current && mediaRecorderRef.current.state === 'recording') {
-        mediaRecorderRef.current.stop();
+      if (mediaRecorderRef.current) {
+        mediaRecorderRef.current.onstop = null;
+        if (mediaRecorderRef.current.state === 'recording') {
+          mediaRecorderRef.current.stop();
+        }
+      }
+      if (streamRef.current) {
+        streamRef.current.getTracks().forEach((track) => track.stop());
+        streamRef.current = null;
       }
     };
   }, []);
 
   const startHearingRecording = async () => {
     setError(null);
+    const targetCaseId = caseId;
     try {
       const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      streamRef.current = stream;
       audioChunksRef.current = [];
 
       const mediaRecorder = new MediaRecorder(stream);
@@ -51,12 +65,26 @@ export default function HearingRecorder({
 
       mediaRecorder.onstop = async () => {
         stream.getTracks().forEach((track) => track.stop());
+        streamRef.current = null;
+        if (isUnmountedRef.current) return;
+
+        const elapsedSeconds = Math.max(
+          1,
+          Math.round((Date.now() - recordingStartMsRef.current) / 1000)
+        );
         const rawBlob = new Blob(audioChunksRef.current);
+        if (rawBlob.size === 0) {
+          setError('No audio data was captured. Please check your microphone and try again.');
+          return;
+        }
 
         setIsTranscribing(true);
         try {
           // Decode raw browser audio and convert to 16kHz WAV format (soundfile compliant)
-          const audioCtx = new (window.AudioContext || (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext)({
+          const AudioContextCtor =
+            window.AudioContext ||
+            (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
+          const audioCtx = new AudioContextCtor({
             sampleRate: 16000,
           });
           const arrayBuf = await rawBlob.arrayBuffer();
@@ -69,26 +97,39 @@ export default function HearingRecorder({
           });
 
           const asrResult = await processASR(audioFile);
-          const transcript = asrResult.transcript || 'No speech captured during hearing.';
+          if (isUnmountedRef.current) return;
+
+          const transcript = asrResult.transcript?.trim() || '';
+          if (!transcript) {
+            setError(
+              'No speech was detected in the recording. Please speak clearly or check your microphone input.'
+            );
+            return;
+          }
+
           const newHearing: CaseHearing = {
-            id: `hearing-${Date.now()}`,
+            id: `hearing-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
             title: hearingTitle.trim() || 'Court Hearing Session',
             date: new Date().toISOString().split('T')[0],
-            durationSeconds: recordingSeconds,
-            transcript: transcript,
+            durationSeconds: elapsedSeconds,
+            transcript,
             intent: asrResult.intent,
             segmentsCount: asrResult.segments?.length || 0,
           };
-          onHearingRecorded(newHearing);
+          onHearingRecorded(newHearing, targetCaseId);
         } catch (err: unknown) {
+          if (isUnmountedRef.current) return;
           const msg = err instanceof Error ? err.message : 'ASR processing failed';
           setError(`Transcription failed: ${msg}.`);
         } finally {
-          setIsTranscribing(false);
+          if (!isUnmountedRef.current) {
+            setIsTranscribing(false);
+          }
         }
       };
 
       mediaRecorder.start();
+      recordingStartMsRef.current = Date.now();
       setIsRecording(true);
       setRecordingSeconds(0);
 

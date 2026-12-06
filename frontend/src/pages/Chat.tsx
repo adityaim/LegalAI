@@ -1,16 +1,17 @@
-import { useState, useRef, useEffect } from 'react';
+import { useState, useRef, useEffect, useMemo } from 'react';
 import ReactMarkdown from 'react-markdown';
 import ResultDisplay from '../components/ResultDisplay';
 import AudioRecorder from '../components/AudioRecorder';
-import { useCase } from '../services/CaseContext';
+import { useCase, buildCaseContextText, stripLegacyContextAttachments } from '../services/CaseContext';
 import {
+  API_BASE,
   fuseModalities,
   ragIngest,
   ragQuery,
   llmReason,
   formatResponse,
 } from '../services/api';
-import type { LegalAnswer, FormattedResponse, Citation } from '../types';
+import type { LegalAnswer, FormattedResponse, Citation, LegalCase } from '../types';
 import {
   Send,
   Bot,
@@ -27,7 +28,9 @@ import {
   X,
   ExternalLink,
   BookOpen,
-  Sparkles,
+  Mic,
+  Eye,
+  EyeOff,
 } from 'lucide-react';
 
 interface Message {
@@ -55,8 +58,152 @@ const DEFAULT_WELCOME_MESSAGE: Message = {
   timestamp: new Date(),
 };
 
+function buildWelcomeContent(activeCase: LegalCase | null): string {
+  if (!activeCase) return DEFAULT_WELCOME_MESSAGE.content;
+
+  const cleanBrief =
+    stripLegacyContextAttachments(activeCase.contextText || '').trim() ||
+    activeCase.description;
+  const briefPreview =
+    cleanBrief.length > 280 ? `${cleanBrief.slice(0, 280).trimEnd()}…` : cleanBrief;
+
+  const filesSummary =
+    activeCase.files.length > 0
+      ? `\n- **Attached Documents / Media (${activeCase.files.length}):** ` +
+        activeCase.files
+          .map((f) => {
+            const chars = f.extractedText?.trim().length || 0;
+            return chars > 0
+              ? `\`${f.name}\` (${f.type}, ${chars} chars extracted)`
+              : `\`${f.name}\` (${f.type}, no text extracted)`;
+          })
+          .join(', ')
+      : '';
+
+  const hearingsSummary =
+    activeCase.hearings.length > 0
+      ? `\n- **Court Hearing Transcripts (${activeCase.hearings.length}):** ` +
+        activeCase.hearings
+          .map((h) => {
+            const chars = h.transcript?.trim().length || 0;
+            return chars > 0
+              ? `\`${h.title}\` (${h.date}, ${chars} chars)`
+              : `\`${h.title}\` (${h.date}, empty transcript)`;
+          })
+          .join(', ')
+      : '';
+
+  const briefLine = briefPreview ? `\n- **Case Brief:** ${briefPreview}` : '';
+
+  return (
+    `### ⚖️ Matter Consultation: ${activeCase.title}\n` +
+    `**Case Number:** \`${activeCase.caseNumber}\` | **Court:** ${activeCase.court}` +
+    `${briefLine}${filesSummary}${hearingsSummary}\n\n` +
+    `Ask any question regarding the case facts, uploaded documents, hearing transcripts, or statutory provisions under Indian Law.`
+  );
+}
+
+function buildCaseFusionPayload(activeCase: LegalCase, language: 'en' | 'hi') {
+  const cleanBrief = stripLegacyContextAttachments(activeCase.contextText || '');
+  const briefText =
+    cleanBrief ||
+    `[CASE: ${activeCase.title}]\nDocket: ${activeCase.caseNumber}\nClient: ${activeCase.clientName}\nCourt: ${activeCase.court}\nDescription: ${activeCase.description}`;
+
+  const fusionPayload: {
+    ocr_result?: Record<string, unknown>;
+    asr_result?: Record<string, unknown>;
+    typed_text: string;
+  } = {
+    typed_text: briefText,
+  };
+
+  const docFiles = (activeCase.files || []).filter((f) => f.type !== 'audio');
+  if (docFiles.length > 0) {
+    const filesBlock = docFiles
+      .map((f) => {
+        const content = f.extractedText?.trim() || `File attached: ${f.name} (${f.type})`;
+        return `[ATTACHED FILE: ${f.name}]\nDocument Type: ${f.type}\nContent:\n${content}\n[/ATTACHED FILE]`;
+      })
+      .join('\n\n');
+    const ocrFullText = `[CASE EVIDENTIARY DOCUMENTS & UPLOADED FILES]\n${filesBlock}\n[/CASE EVIDENTIARY DOCUMENTS & UPLOADED FILES]`;
+
+    fusionPayload.ocr_result = {
+      source: 'OCR',
+      language,
+      pages: Math.max(1, docFiles.length),
+      full_text: ocrFullText,
+      blocks: [],
+      metadata: {
+        doc_type: activeCase.matterType,
+        parties: activeCase.clientName ? [activeCase.clientName] : [],
+        date: activeCase.createdDate,
+        jurisdiction: activeCase.court,
+      },
+      processing_time_s: 0.01,
+      low_confidence_pages: [],
+    };
+  }
+
+  const audioFiles = (activeCase.files || []).filter((f) => f.type === 'audio');
+  const hearings = activeCase.hearings || [];
+  const audioEntries: Array<{ text: string; duration: number }> = [];
+
+  for (const f of audioFiles) {
+    const content = f.extractedText?.trim() || `Audio recording attached: ${f.name}`;
+    audioEntries.push({
+      text: `[ATTACHED FILE: ${f.name}]\nDocument Type: audio\nContent:\n${content}\n[/ATTACHED FILE]`,
+      duration: 1,
+    });
+  }
+
+  for (const h of hearings) {
+    const transcript = h.transcript?.trim() || '(No transcript recorded)';
+    audioEntries.push({
+      text: `[COURT HEARING: ${h.title} (${h.date})]\nDuration: ${h.durationSeconds}s\nTranscript:\n${transcript}\n[/COURT HEARING]`,
+      duration: Math.max(1, h.durationSeconds || 1),
+    });
+  }
+
+  if (audioEntries.length > 0) {
+    const asrTranscriptText = `[HEARING TRANSCRIPTS]\n${audioEntries.map((e) => e.text).join('\n\n')}\n[/HEARING TRANSCRIPTS]`;
+    let cursorS = 0;
+    const segments = audioEntries.map((entry, idx) => {
+      const start_s = cursorS;
+      const end_s = start_s + entry.duration;
+      cursorS = end_s;
+      const prefix = idx === 0 ? '[HEARING TRANSCRIPTS]\n' : '';
+      const suffix = idx === audioEntries.length - 1 ? '\n[/HEARING TRANSCRIPTS]' : '';
+      return {
+        segment_id: idx,
+        start_s,
+        end_s,
+        text: `${prefix}${entry.text}${suffix}`,
+        confidence: 95.0,
+        no_speech_prob: 0.0,
+        review_required: false,
+        asr_engine: 'whisper',
+        language,
+      };
+    });
+
+    fusionPayload.asr_result = {
+      source: 'ASR',
+      language,
+      language_probability: 1.0,
+      duration_s: Math.max(1, cursorS),
+      transcript: asrTranscriptText,
+      segments,
+      intent: 'unknown',
+      processing_time_s: 0.01,
+      low_confidence_segments: 0,
+    };
+  }
+
+  return fusionPayload;
+}
+
 export default function Chat() {
-  const { cases, activeCase, setActiveCaseId, generalDocs } = useCase();
+  const { cases, activeCase, setActiveCaseId } = useCase();
 
   // Language state (Feature: English ↔ Hindi)
   const [selectedLanguage, setSelectedLanguage] = useState<'en' | 'hi'>('en');
@@ -83,14 +230,20 @@ export default function Chat() {
   });
 
   const activeKey = activeCase ? activeCase.id : 'general';
-  const messages = caseChatMap[activeKey] || [
-    {
-      ...DEFAULT_WELCOME_MESSAGE,
-      content: activeCase
-        ? `### ⚖️ Matter Consultation: ${activeCase.title}\n**Case Number:** \`${activeCase.caseNumber}\` | **Court:** ${activeCase.court}\n\nAsk any question regarding the case facts, parties, pleadings, or statutory provisions under Indian Law.`
-        : DEFAULT_WELCOME_MESSAGE.content,
-    },
-  ];
+  const caseContextText = useMemo(
+    () => (activeCase ? buildCaseContextText(activeCase) : ''),
+    [activeCase]
+  );
+  const welcomeContent = useMemo(() => buildWelcomeContent(activeCase), [activeCase]);
+
+  // Keep welcome dispatch synchronized with the active case's current brief, files, and hearings
+  const messages = useMemo(() => {
+    const stored = caseChatMap[activeKey];
+    if (!stored || stored.length === 0) {
+      return [{ ...DEFAULT_WELCOME_MESSAGE, content: welcomeContent }];
+    }
+    return stored.map((m) => (m.id === 'welcome' ? { ...m, content: welcomeContent } : m));
+  }, [caseChatMap, activeKey, welcomeContent]);
 
   // Save to localStorage whenever caseChatMap updates
   useEffect(() => {
@@ -103,13 +256,46 @@ export default function Chat() {
 
   // ─── Right Panel: Interactive Citations & Document Inspector ─────────────────
   const [citationDrawerOpen, setCitationDrawerOpen] = useState(false);
+  const [drawerTab, setDrawerTab] = useState<'context' | 'citations'>('context');
   const [activeCitations, setActiveCitations] = useState<Citation[]>([]);
   const [activeDocContext, setActiveDocContext] = useState<string>('');
   const [highlightedIndex, setHighlightedIndex] = useState<number>(0);
+  const [showInlinePreview, setShowInlinePreview] = useState(false);
+  const [selectedContextItemId, setSelectedContextItemId] = useState<string | null>(null);
   const citationRefs = useRef<(HTMLDivElement | null)[]>([]);
+  const contextItemRefs = useRef<Record<string, HTMLDivElement | null>>({});
 
   const messagesEndRef = useRef<HTMLDivElement>(null);
   const inputRef = useRef<HTMLTextAreaElement>(null);
+
+  // Reset stale citations and drawer selection when switching cases
+  useEffect(() => {
+    setActiveCitations([]);
+    setHighlightedIndex(0);
+    citationRefs.current = [];
+    setSelectedContextItemId(null);
+    setShowInlinePreview(false);
+    if (!activeCase) {
+      setCitationDrawerOpen(false);
+    } else if (drawerTab === 'citations') {
+      setDrawerTab('context');
+    }
+  }, [activeCase?.id]);
+
+  // Auto-update inspector context whenever activeCase brief, files, or hearings change
+  useEffect(() => {
+    setActiveDocContext(caseContextText);
+  }, [caseContextText]);
+
+  // Scroll to selected file/hearing inside Case Context drawer when clicked from banner chip
+  useEffect(() => {
+    if (citationDrawerOpen && drawerTab === 'context' && selectedContextItemId) {
+      contextItemRefs.current[selectedContextItemId]?.scrollIntoView({
+        behavior: 'smooth',
+        block: 'nearest',
+      });
+    }
+  }, [citationDrawerOpen, drawerTab, selectedContextItemId]);
 
   useEffect(() => {
     messagesEndRef.current?.scrollIntoView({ behavior: 'smooth' });
@@ -126,13 +312,23 @@ export default function Chat() {
 
   const setMessagesForCurrentCase = (updater: (prev: Message[]) => Message[]) => {
     setCaseChatMap((prevMap) => {
-      const currentList = prevMap[activeKey] || [DEFAULT_WELCOME_MESSAGE];
+      const currentList = prevMap[activeKey] || [
+        { ...DEFAULT_WELCOME_MESSAGE, content: welcomeContent },
+      ];
       const updatedList = updater(currentList);
       return {
         ...prevMap,
         [activeKey]: updatedList,
       };
     });
+  };
+
+  const openContextDrawerForItem = (itemId?: string) => {
+    if (itemId) {
+      setSelectedContextItemId(itemId);
+    }
+    setDrawerTab('context');
+    setCitationDrawerOpen(true);
   };
 
   const sendMessageWithQuery = async (queryText: string) => {
@@ -156,72 +352,50 @@ export default function Chat() {
     try {
       const startTime = performance.now();
 
-      // 1. Prepare typed context (incorporating Active Case brief + ALL attached files + hearings)
-      let combinedTypedText = query;
-      if (activeCase) {
-        const sections: string[] = [];
+      // 1. Prepare multimodal context (Case brief + ALL attached files + ALL hearings, without query pollution)
+      const fusionPayload = activeCase
+        ? buildCaseFusionPayload(activeCase, selectedLanguage)
+        : { typed_text: query };
 
-        // Base case brief / facts
-        if (activeCase.contextText?.trim()) {
-          sections.push(activeCase.contextText.trim());
-        } else {
-          sections.push(`[CASE: ${activeCase.title}]\nDocket: ${activeCase.caseNumber}\nCourt: ${activeCase.court}\nDescription: ${activeCase.description}`);
-        }
-
-        // Uploaded evidentiary documents & files
-        if (activeCase.files && activeCase.files.length > 0) {
-          const filesBlock = activeCase.files
-            .map((f) => {
-              const content = f.extractedText?.trim() || `File attached: ${f.name} (${f.type})`;
-              return `[ATTACHED FILE: ${f.name}]\nDocument Type: ${f.type}\nContent:\n${content}\n[/ATTACHED FILE]`;
-            })
-            .join('\n\n');
-
-          // Only append filesBlock if not already fully embedded in contextText
-          if (!activeCase.contextText || !activeCase.contextText.includes('[ATTACHED FILE:')) {
-            sections.push(`[CASE EVIDENTIARY DOCUMENTS & UPLOADED FILES]\n${filesBlock}\n[/CASE EVIDENTIARY DOCUMENTS & UPLOADED FILES]`);
-          }
-        }
-
-        // Hearing transcripts
-        if (activeCase.hearings && activeCase.hearings.length > 0) {
-          const hearingsBlock = activeCase.hearings
-            .map((h) => `[COURT HEARING: ${h.title} (${h.date})]\n${h.transcript}\n[/COURT HEARING]`)
-            .join('\n\n');
-          if (!activeCase.contextText || !activeCase.contextText.includes('[COURT HEARING:')) {
-            sections.push(`[HEARING TRANSCRIPTS]\n${hearingsBlock}\n[/HEARING TRANSCRIPTS]`);
-          }
-        }
-
-        // User query wrapper
-        sections.push(`[USER INQUIRY]\n${query}\n[/USER INQUIRY]`);
-        combinedTypedText = sections.join('\n\n');
-      }
-
-      // 2. Fuse (typed text + case context)
-      const fused = await fuseModalities({ typed_text: combinedTypedText });
+      // 2. Fuse (OCR documents + ASR hearing transcripts + typed brief)
+      const fused = await fuseModalities(fusionPayload);
 
       // Determine RAG collection: isolate by activeCase id to prevent cross-matter leakage
-      const caseCollection = activeCase ? `case_${activeCase.id.replace(/[^a-zA-Z0-9_-]/g, '_')}` : 'legal_ai_default';
+      const caseCollection = activeCase
+        ? `case_${activeCase.id.replace(/[^a-zA-Z0-9_-]/g, '_')}`
+        : 'legal_ai_default';
 
-      // 3. Ingest into RAG Vector Store
-      await ragIngest(fused as unknown as Record<string, unknown>, caseCollection);
+      // 3. Ingest into RAG Vector Store (replace case collection so edited/deleted docs/hearings stay current)
+      await ragIngest(
+        fused as unknown as Record<string, unknown>,
+        caseCollection,
+        Boolean(activeCase)
+      );
 
-      // 4. Query RAG (retrieve top citations for this case context)
-      const retrieval = await ragQuery(query, 5, caseCollection);
+      // 4. Query RAG with sufficient top_k to cover multi-document & multi-hearing case contexts
+      const topK = activeCase
+        ? Math.min(50, Math.max(12, (activeCase.files.length + activeCase.hearings.length) * 4 + 4))
+        : 8;
+      const retrieval = await ragQuery(query, topK, caseCollection);
+
+      const retrievalContext =
+        retrieval.chunks.length > 0
+          ? `[CONTEXT]\n${retrieval.chunks
+              .map(
+                (c, i) =>
+                  `[${i + 1}] source=${c.source_modality} score=${c.score != null ? c.score.toFixed(3) : '0.000'}\n${c.text}`
+              )
+              .join('\n\n')}\n[/CONTEXT]`
+          : '';
 
       // 5. LLM Reasoning with statutory grounding and target language
       const answer = await llmReason({
         query,
         fused_document_text: fused.fused_text,
-        retrieval_context: retrieval.chunks
-          .map(
-            (c, i) =>
-              `[${i + 1}] source=${c.source_modality} score=${c.score?.toFixed(3) ?? 'n/a'}\n${c.text}`
-          )
-          .join('\n\n'),
+        retrieval_context: retrievalContext,
         language: selectedLanguage,
         detected_intent: fused.detected_intent,
+        max_tokens: activeCase ? 2048 : 1024,
       });
 
       // 6. Format response
@@ -249,7 +423,8 @@ export default function Chat() {
       // Automatically open the Citation Drawer on the right if citations were identified
       if (answer.citations && answer.citations.length > 0) {
         setActiveCitations(answer.citations);
-        setActiveDocContext(combinedTypedText);
+        setActiveDocContext(caseContextText);
+        setDrawerTab('citations');
         setCitationDrawerOpen(true);
         setHighlightedIndex(0);
       }
@@ -260,7 +435,7 @@ export default function Chat() {
         {
           id: (Date.now() + 1).toString(),
           role: 'assistant',
-          content: `⚠️ **Processing Error**: ${errMsg}\n\nEnsure backend is responding at \`http://127.0.0.1:8001\`.`,
+          content: `⚠️ **Processing Error**: ${errMsg}\n\nEnsure backend is responding at \`${API_BASE}\`.`,
           timestamp: new Date(),
         },
       ]);
@@ -296,15 +471,21 @@ export default function Chat() {
         {
           id: 'welcome',
           role: 'system',
-          content: activeCase
-            ? `Chat cleared for **${activeCase.title}** (${activeCase.caseNumber}). Enter your query to begin consultation.`
-            : 'General consultation chat cleared. Enter your query to begin.',
+          content: welcomeContent,
           timestamp: new Date(),
         },
       ],
     }));
     setCitationDrawerOpen(false);
   };
+
+  const activeDocFiles = activeCase ? activeCase.files.filter((f) => f.type !== 'audio') : [];
+  const activeAudioFiles = activeCase ? activeCase.files.filter((f) => f.type === 'audio') : [];
+  const extractedDocCount = activeDocFiles.filter((f) => Boolean(f.extractedText?.trim())).length;
+  const transcriptCount = activeCase
+    ? activeCase.hearings.filter((h) => Boolean(h.transcript?.trim())).length +
+      activeAudioFiles.filter((f) => Boolean(f.extractedText?.trim())).length
+    : 0;
 
   return (
     <div
@@ -413,17 +594,51 @@ export default function Chat() {
               </select>
             </div>
 
+            {/* Toggle Case Context Drawer */}
+            {activeCase && (
+              <button
+                type="button"
+                className={`btn btn-sm ${citationDrawerOpen && drawerTab === 'context' ? 'btn-primary' : 'btn-secondary'}`}
+                onClick={() => {
+                  if (citationDrawerOpen && drawerTab === 'context') {
+                    setCitationDrawerOpen(false);
+                  } else {
+                    setDrawerTab('context');
+                    setCitationDrawerOpen(true);
+                  }
+                }}
+                style={{ fontSize: '0.74rem', padding: '6px 10px' }}
+                title="View Case Brief, Extracted Document Texts & Hearing Transcripts"
+              >
+                <FileText size={14} />
+                <span>
+                  Case Context ({activeCase.files.length + activeCase.hearings.length})
+                </span>
+              </button>
+            )}
+
             {/* Toggle Citation Drawer manually if citations available */}
             {activeCitations.length > 0 && (
               <button
                 type="button"
-                className={`btn btn-sm ${citationDrawerOpen ? 'btn-primary' : 'btn-secondary'}`}
-                onClick={() => setCitationDrawerOpen(!citationDrawerOpen)}
+                className={`btn btn-sm ${citationDrawerOpen && drawerTab === 'citations' ? 'btn-primary' : 'btn-secondary'}`}
+                onClick={() => {
+                  if (citationDrawerOpen && drawerTab === 'citations') {
+                    setCitationDrawerOpen(false);
+                  } else {
+                    setDrawerTab('citations');
+                    setCitationDrawerOpen(true);
+                  }
+                }}
                 style={{ fontSize: '0.74rem', padding: '6px 10px' }}
                 title="Toggle Citations & Documents Inspector"
               >
                 <BookOpen size={14} />
-                <span>{citationDrawerOpen ? 'Hide Citations' : `Citations (${activeCitations.length})`}</span>
+                <span>
+                  {citationDrawerOpen && drawerTab === 'citations'
+                    ? 'Hide Citations'
+                    : `Citations (${activeCitations.length})`}
+                </span>
               </button>
             )}
 
@@ -446,23 +661,183 @@ export default function Chat() {
               background: 'var(--accent-soft)',
               border: '1px solid var(--accent-border)',
               borderRadius: 'var(--radius)',
-              padding: '8px 14px',
+              padding: '10px 14px',
               marginBottom: 10,
               display: 'flex',
-              alignItems: 'center',
-              justifyContent: 'space-between',
+              flexDirection: 'column',
+              gap: 8,
               flexShrink: 0,
             }}
           >
-            <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-              <Info size={15} color="var(--accent)" />
-              <span style={{ fontSize: '0.8rem', fontWeight: 600, color: 'var(--text-primary)' }}>
-                Matter Scoped: <strong>{activeCase.title}</strong> • Court: {activeCase.court} • Files: {activeCase.files.length}
-              </span>
+            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 10, flexWrap: 'wrap' }}>
+              <div style={{ display: 'flex', alignItems: 'center', gap: 8, minWidth: 0 }}>
+                <Info size={15} color="var(--accent)" style={{ flexShrink: 0 }} />
+                <span style={{ fontSize: '0.8rem', fontWeight: 600, color: 'var(--text-primary)' }}>
+                  Matter Scoped: <strong>{activeCase.title}</strong> • Court: {activeCase.court} • Docs:{' '}
+                  {activeDocFiles.length} ({extractedDocCount} extracted) • Hearings/Audio:{' '}
+                  {activeCase.hearings.length + activeAudioFiles.length} ({transcriptCount} transcripts)
+                </span>
+              </div>
+              <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexShrink: 0 }}>
+                <button
+                  type="button"
+                  className="btn btn-sm btn-secondary"
+                  onClick={() => setShowInlinePreview((prev) => !prev)}
+                  style={{ fontSize: '0.7rem', padding: '3px 8px', display: 'inline-flex', alignItems: 'center', gap: 4 }}
+                  title="Toggle inline preview of case brief, extracted documents, and hearing transcripts"
+                >
+                  {showInlinePreview ? <EyeOff size={12} /> : <Eye size={12} />}
+                  <span>{showInlinePreview ? 'Hide Preview' : 'Preview Context'}</span>
+                </button>
+                <button
+                  type="button"
+                  className="btn btn-sm btn-secondary"
+                  onClick={() => openContextDrawerForItem()}
+                  style={{ fontSize: '0.7rem', padding: '3px 8px' }}
+                >
+                  Inspect Extracted Context
+                </button>
+                <span className="badge badge-accent" style={{ fontSize: '0.68rem' }}>
+                  {activeCase.matterType}
+                </span>
+              </div>
             </div>
-            <span className="badge badge-accent" style={{ fontSize: '0.68rem' }}>
-              {activeCase.matterType}
-            </span>
+
+            {(activeCase.files.length > 0 || activeCase.hearings.length > 0) && (
+              <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6 }}>
+                {activeCase.files.map((file) => {
+                  const hasExtracted = Boolean(file.extractedText?.trim());
+                  const charCount = file.extractedText?.trim().length || 0;
+                  return (
+                    <button
+                      key={file.id}
+                      type="button"
+                      onClick={() => openContextDrawerForItem(file.id)}
+                      title={
+                        hasExtracted
+                          ? `${file.extractedText!.slice(0, 180)} (${charCount} chars)`
+                          : `${file.name} (no extracted text)`
+                      }
+                      style={{
+                        display: 'inline-flex',
+                        alignItems: 'center',
+                        gap: 5,
+                        padding: '3px 8px',
+                        borderRadius: 999,
+                        border:
+                          selectedContextItemId === file.id && citationDrawerOpen && drawerTab === 'context'
+                            ? '1px solid var(--accent)'
+                            : '1px solid var(--border)',
+                        background: '#ffffff',
+                        color: 'var(--text-secondary)',
+                        fontSize: '0.7rem',
+                        fontWeight: 600,
+                        cursor: 'pointer',
+                      }}
+                    >
+                      {file.type === 'audio' ? (
+                        <Mic size={11} color="#9333ea" />
+                      ) : (
+                        <FileText size={11} color="var(--accent)" />
+                      )}
+                      <span>{file.name}</span>
+                      <span
+                        style={{
+                          fontSize: '0.62rem',
+                          color: hasExtracted ? '#15803d' : '#b45309',
+                          fontWeight: 700,
+                        }}
+                      >
+                        {hasExtracted ? `• ${charCount}ch` : '• empty'}
+                      </span>
+                    </button>
+                  );
+                })}
+                {activeCase.hearings.map((hearing) => {
+                  const hasTranscript = Boolean(hearing.transcript?.trim());
+                  const charCount = hearing.transcript?.trim().length || 0;
+                  return (
+                    <button
+                      key={hearing.id}
+                      type="button"
+                      onClick={() => openContextDrawerForItem(hearing.id)}
+                      title={
+                        hasTranscript
+                          ? `${hearing.transcript.slice(0, 180)} (${charCount} chars)`
+                          : hearing.title
+                      }
+                      style={{
+                        display: 'inline-flex',
+                        alignItems: 'center',
+                        gap: 5,
+                        padding: '3px 8px',
+                        borderRadius: 999,
+                        border:
+                          selectedContextItemId === hearing.id && citationDrawerOpen && drawerTab === 'context'
+                            ? '1px solid #4f46e5'
+                            : '1px solid #c7d2fe',
+                        background: '#eef2ff',
+                        color: '#3730a3',
+                        fontSize: '0.7rem',
+                        fontWeight: 600,
+                        cursor: 'pointer',
+                      }}
+                    >
+                      <Mic size={11} color="#4f46e5" />
+                      <span>
+                        {hearing.title} ({hearing.date})
+                      </span>
+                      <span style={{ fontSize: '0.62rem', opacity: 0.8 }}>
+                        {hasTranscript ? `• ${charCount}ch` : '• empty'}
+                      </span>
+                    </button>
+                  );
+                })}
+              </div>
+            )}
+
+            {showInlinePreview && (
+              <div
+                className="fade-in"
+                style={{
+                  background: '#ffffff',
+                  border: '1px solid var(--border)',
+                  borderRadius: 'var(--radius-sm)',
+                  padding: '10px 12px',
+                  maxHeight: 170,
+                  overflowY: 'auto',
+                  display: 'flex',
+                  flexDirection: 'column',
+                  gap: 6,
+                }}
+              >
+                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+                  <span style={{ fontSize: '0.72rem', fontWeight: 800, color: 'var(--text-primary)' }}>
+                    Active Case Context Snapshot ({caseContextText.length.toLocaleString()} chars)
+                  </span>
+                  <button
+                    type="button"
+                    className="btn btn-sm btn-secondary"
+                    onClick={() => openContextDrawerForItem()}
+                    style={{ fontSize: '0.66rem', padding: '2px 7px' }}
+                  >
+                    Open Full Inspector →
+                  </button>
+                </div>
+                <pre
+                  style={{
+                    fontSize: '0.72rem',
+                    lineHeight: 1.5,
+                    color: 'var(--text-secondary)',
+                    whiteSpace: 'pre-wrap',
+                    fontFamily: 'inherit',
+                    margin: 0,
+                  }}
+                >
+                  {caseContextText}
+                </pre>
+              </div>
+            )}
           </div>
         )}
 
@@ -484,7 +859,8 @@ export default function Chat() {
               message={msg}
               onInspectCitations={(citations) => {
                 setActiveCitations(citations);
-                setActiveDocContext(activeCase?.contextText || '');
+                setActiveDocContext(caseContextText);
+                setDrawerTab('citations');
                 setCitationDrawerOpen(true);
                 setHighlightedIndex(0);
               }}
@@ -652,7 +1028,7 @@ export default function Chat() {
         </div>
       </div>
 
-      {/* ─── RIGHT PANEL: INTERACTIVE CITATIONS & DOCUMENT INSPECTOR ─────────── */}
+      {/* ─── RIGHT PANEL: CASE CONTEXT & CITATIONS INSPECTOR ───────────────── */}
       {citationDrawerOpen && (
         <aside
           className="fade-in"
@@ -671,217 +1047,458 @@ export default function Chat() {
           {/* Drawer Header */}
           <div
             style={{
-              padding: '16px 20px',
+              padding: '14px 18px',
               borderBottom: '1px solid var(--border)',
               display: 'flex',
-              justifyContent: 'space-between',
-              alignItems: 'center',
+              flexDirection: 'column',
+              gap: 10,
               background: '#f8fafc',
             }}
           >
-            <div>
-              <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-                <BookOpen size={16} color="var(--accent)" />
-                <h3 style={{ fontSize: '0.95rem', fontWeight: 800, color: 'var(--text-primary)' }}>
-                  Authorities & Document Excerpts
-                </h3>
-              </div>
-              <p style={{ fontSize: '0.72rem', color: 'var(--text-muted)', marginTop: 2 }}>
-                {activeCitations.length} cited source{activeCitations.length !== 1 ? 's' : ''} grounding this response
-              </p>
-            </div>
-
-            <button
-              type="button"
-              className="btn btn-sm btn-secondary"
-              onClick={() => setCitationDrawerOpen(false)}
-              style={{ padding: '4px 8px' }}
-            >
-              <X size={15} />
-            </button>
-          </div>
-
-          {/* Scroller Controls Toolbar */}
-          <div
-            style={{
-              padding: '8px 16px',
-              borderBottom: '1px solid var(--border-light)',
-              display: 'flex',
-              justifyContent: 'space-between',
-              alignItems: 'center',
-              background: '#ffffff',
-            }}
-          >
-            <span style={{ fontSize: '0.72rem', fontWeight: 700, color: 'var(--text-secondary)' }}>
-              Jump to Citation:
-            </span>
-
-            <div style={{ display: 'flex', gap: 4 }}>
-              {activeCitations.map((_, i) => (
-                <button
-                  key={i}
-                  type="button"
-                  onClick={() => scrollToCitation(i)}
-                  style={{
-                    width: 26,
-                    height: 26,
-                    borderRadius: 4,
-                    border: '1px solid var(--border)',
-                    background: highlightedIndex === i ? 'var(--accent)' : '#f8fafc',
-                    color: highlightedIndex === i ? '#ffffff' : 'var(--text-secondary)',
-                    fontSize: '0.72rem',
-                    fontWeight: 700,
-                    cursor: 'pointer',
-                  }}
-                >
-                  [{i + 1}]
-                </button>
-              ))}
-            </div>
-
-            <div style={{ display: 'flex', gap: 4 }}>
-              <button
-                type="button"
-                className="btn btn-sm btn-secondary"
-                disabled={highlightedIndex <= 0}
-                onClick={() => scrollToCitation(Math.max(0, highlightedIndex - 1))}
-                style={{ padding: '4px 6px' }}
-                title="Previous citation"
-              >
-                <ChevronUp size={14} />
-              </button>
-              <button
-                type="button"
-                className="btn btn-sm btn-secondary"
-                disabled={highlightedIndex >= activeCitations.length - 1}
-                onClick={() => scrollToCitation(Math.min(activeCitations.length - 1, highlightedIndex + 1))}
-                style={{ padding: '4px 6px' }}
-                title="Next citation"
-              >
-                <ChevronDown size={14} />
-              </button>
-            </div>
-          </div>
-
-          {/* Citations Scroll List */}
-          <div
-            style={{
-              flex: 1,
-              overflowY: 'auto',
-              padding: '16px',
-              display: 'flex',
-              flexDirection: 'column',
-              gap: 14,
-            }}
-          >
-            {activeCitations.map((cit, idx) => {
-              const isSelected = highlightedIndex === idx;
-              const excerpt = cit.text_excerpt || '';
-              const score = cit.relevance_score ?? 1.0;
-              const searchUrl = `https://indiankanoon.org/search/?formInput=${encodeURIComponent(excerpt.slice(0, 70))}`;
-
-              return (
-                <div
-                  key={idx}
-                  ref={(el) => {
-                    citationRefs.current[idx] = el;
-                  }}
-                  onClick={() => setHighlightedIndex(idx)}
-                  className="fade-in"
-                  style={{
-                    background: isSelected ? '#eff6ff' : '#ffffff',
-                    border: isSelected ? '2px solid var(--accent)' : '1px solid var(--border)',
-                    borderRadius: 'var(--radius)',
-                    padding: 14,
-                    boxShadow: isSelected ? 'var(--shadow-sm)' : 'none',
-                    cursor: 'pointer',
-                    transition: 'all 0.15s ease',
-                  }}
-                >
-                  {/* Card Meta */}
-                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 8 }}>
-                    <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
-                      <span
-                        className={isSelected ? 'badge badge-primary' : 'badge badge-info'}
-                        style={{ fontSize: '0.68rem', fontWeight: 800 }}
-                      >
-                        Citation [{idx + 1}]
-                      </span>
-                      <span className="badge badge-accent" style={{ fontSize: '0.65rem' }}>
-                        {cit.source_modality || 'Legal Source'}
-                      </span>
-                    </div>
-
-                    <span style={{ fontSize: '0.68rem', color: 'var(--text-muted)' }}>
-                      Relevance: {(score * 100).toFixed(0)}%
-                    </span>
-                  </div>
-
-                  {/* Excerpt Body with Highlighting */}
-                  <div
-                    style={{
-                      fontSize: '0.8rem',
-                      lineHeight: 1.55,
-                      color: isSelected ? '#0f172a' : 'var(--text-secondary)',
-                      background: isSelected ? '#ffffff' : '#f8fafc',
-                      padding: 10,
-                      borderRadius: 'var(--radius-sm)',
-                      border: '1px solid var(--border-light)',
-                      fontFamily: 'monospace',
-                      whiteSpace: 'pre-wrap',
-                      marginBottom: 10,
-                    }}
-                  >
-                    {excerpt}
-                  </div>
-
-                  {/* Verification & Bare Act Link */}
-                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-                    <a
-                      href={searchUrl}
-                      target="_blank"
-                      rel="noopener noreferrer"
-                      className="btn btn-sm btn-secondary"
-                      style={{ fontSize: '0.7rem', padding: '3px 8px', display: 'flex', alignItems: 'center', gap: 4 }}
-                      onClick={(e) => e.stopPropagation()}
-                    >
-                      <span>Search on Indian Kanoon</span>
-                      <ExternalLink size={11} />
-                    </a>
-
-                    {isSelected && (
-                      <span style={{ fontSize: '0.68rem', color: 'var(--accent)', fontWeight: 700 }}>
-                        ● Active in Context
-                      </span>
-                    )}
-                  </div>
+            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+              <div>
+                <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+                  <BookOpen size={16} color="var(--accent)" />
+                  <h3 style={{ fontSize: '0.95rem', fontWeight: 800, color: 'var(--text-primary)' }}>
+                    {drawerTab === 'context' ? 'Case Context & Transcripts' : 'Authorities & Document Excerpts'}
+                  </h3>
                 </div>
-              );
-            })}
+                <p style={{ fontSize: '0.72rem', color: 'var(--text-muted)', marginTop: 2 }}>
+                  {drawerTab === 'context'
+                    ? `${activeCase?.files.length || 0} document(s) & ${activeCase?.hearings.length || 0} hearing(s) loaded in context`
+                    : `${activeCitations.length} cited source${activeCitations.length !== 1 ? 's' : ''} grounding this response`}
+                </p>
+              </div>
 
-            {/* Matter Context Summary in Drawer */}
-            {activeCase && (
+              <button
+                type="button"
+                className="btn btn-sm btn-secondary"
+                onClick={() => setCitationDrawerOpen(false)}
+                style={{ padding: '4px 8px' }}
+              >
+                <X size={15} />
+              </button>
+            </div>
+
+            {/* Drawer Mode Tabs */}
+            <div style={{ display: 'flex', gap: 6 }}>
+              {activeCase && (
+                <button
+                  type="button"
+                  className={`btn btn-sm ${drawerTab === 'context' ? 'btn-primary' : 'btn-secondary'}`}
+                  onClick={() => setDrawerTab('context')}
+                  style={{ fontSize: '0.72rem', padding: '4px 10px', flex: 1 }}
+                >
+                  <FileText size={13} />
+                  <span>Case Context ({activeCase.files.length + activeCase.hearings.length})</span>
+                </button>
+              )}
+              {activeCitations.length > 0 && (
+                <button
+                  type="button"
+                  className={`btn btn-sm ${drawerTab === 'citations' ? 'btn-primary' : 'btn-secondary'}`}
+                  onClick={() => setDrawerTab('citations')}
+                  style={{ fontSize: '0.72rem', padding: '4px 10px', flex: 1 }}
+                >
+                  <BookOpen size={13} />
+                  <span>Citations ({activeCitations.length})</span>
+                </button>
+              )}
+            </div>
+          </div>
+
+          {drawerTab === 'context' && activeCase ? (
+            <div
+              style={{
+                flex: 1,
+                overflowY: 'auto',
+                padding: '16px',
+                display: 'flex',
+                flexDirection: 'column',
+                gap: 16,
+              }}
+            >
+              {/* Matter Brief */}
               <div
                 style={{
-                  marginTop: 10,
-                  padding: 14,
+                  padding: 12,
                   background: '#f8fafc',
-                  border: '1px dashed var(--border)',
+                  border: '1px solid var(--border)',
                   borderRadius: 'var(--radius)',
                 }}
               >
                 <div style={{ display: 'flex', alignItems: 'center', gap: 6, marginBottom: 6 }}>
-                  <FileText size={14} color="var(--accent)" />
-                  <span style={{ fontSize: '0.75rem', fontWeight: 700, color: 'var(--text-primary)' }}>
-                    Matter Pleadings & Brief
+                  <Briefcase size={14} color="var(--accent)" />
+                  <span style={{ fontSize: '0.75rem', fontWeight: 800, color: 'var(--text-primary)' }}>
+                    Case Brief & Facts
                   </span>
                 </div>
-                <p style={{ fontSize: '0.72rem', color: 'var(--text-secondary)', lineHeight: 1.5 }}>
-                  {activeCase.description}
-                </p>
+                <pre
+                  style={{
+                    fontSize: '0.75rem',
+                    color: 'var(--text-secondary)',
+                    lineHeight: 1.55,
+                    whiteSpace: 'pre-wrap',
+                    fontFamily: 'inherit',
+                    margin: 0,
+                  }}
+                >
+                  {stripLegacyContextAttachments(activeCase.contextText) || activeCase.description}
+                </pre>
               </div>
-            )}
-          </div>
+
+              {/* Uploaded Documents & Extracted Text */}
+              <div>
+                <h4
+                  style={{
+                    fontSize: '0.74rem',
+                    fontWeight: 800,
+                    color: 'var(--text-secondary)',
+                    textTransform: 'uppercase',
+                    letterSpacing: '0.04em',
+                    marginBottom: 8,
+                  }}
+                >
+                  Uploaded Documents & Extracted Text ({activeCase.files.length})
+                </h4>
+                {activeCase.files.length === 0 ? (
+                  <p style={{ fontSize: '0.76rem', color: 'var(--text-muted)', fontStyle: 'italic' }}>
+                    No documents or media uploaded to this case yet.
+                  </p>
+                ) : (
+                  <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
+                    {activeCase.files.map((file) => {
+                      const isSelectedItem = selectedContextItemId === file.id;
+                      const extracted = file.extractedText?.trim() || '';
+                      return (
+                        <div
+                          key={file.id}
+                          ref={(el) => {
+                            contextItemRefs.current[file.id] = el;
+                          }}
+                          style={{
+                            padding: 12,
+                            background: isSelectedItem ? '#eff6ff' : '#ffffff',
+                            border: isSelectedItem ? '2px solid var(--accent)' : '1px solid var(--border)',
+                            borderRadius: 'var(--radius)',
+                          }}
+                        >
+                          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 6, gap: 8 }}>
+                            <span style={{ fontSize: '0.78rem', fontWeight: 700, color: 'var(--text-primary)', wordBreak: 'break-word' }}>
+                              {file.name}
+                            </span>
+                            <div style={{ display: 'flex', alignItems: 'center', gap: 4, flexShrink: 0 }}>
+                              <span style={{ fontSize: '0.64rem', color: extracted ? '#15803d' : '#b45309', fontWeight: 700 }}>
+                                {extracted ? `${extracted.length} chars` : 'No text'}
+                              </span>
+                              <span className="badge badge-info" style={{ fontSize: '0.64rem', textTransform: 'uppercase' }}>
+                                {file.type}
+                              </span>
+                            </div>
+                          </div>
+                          <div
+                            style={{
+                              background: '#f8fafc',
+                              border: '1px solid var(--border-light)',
+                              borderRadius: 'var(--radius-sm)',
+                              padding: 10,
+                              fontSize: '0.75rem',
+                              lineHeight: 1.55,
+                              color: 'var(--text-secondary)',
+                              fontFamily: 'monospace',
+                              whiteSpace: 'pre-wrap',
+                              maxHeight: 200,
+                              overflowY: 'auto',
+                            }}
+                          >
+                            {extracted || '(No extracted text available)'}
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
+                )}
+              </div>
+
+              {/* Court Hearing Transcripts */}
+              <div>
+                <h4
+                  style={{
+                    fontSize: '0.74rem',
+                    fontWeight: 800,
+                    color: 'var(--text-secondary)',
+                    textTransform: 'uppercase',
+                    letterSpacing: '0.04em',
+                    marginBottom: 8,
+                  }}
+                >
+                  Court Hearing Transcripts ({activeCase.hearings.length})
+                </h4>
+                {activeCase.hearings.length === 0 ? (
+                  <p style={{ fontSize: '0.76rem', color: 'var(--text-muted)', fontStyle: 'italic' }}>
+                    No recorded court hearings for this case yet.
+                  </p>
+                ) : (
+                  <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
+                    {activeCase.hearings.map((hearing) => {
+                      const isSelectedItem = selectedContextItemId === hearing.id;
+                      const transcript = hearing.transcript?.trim() || '';
+                      return (
+                        <div
+                          key={hearing.id}
+                          ref={(el) => {
+                            contextItemRefs.current[hearing.id] = el;
+                          }}
+                          style={{
+                            padding: 12,
+                            background: isSelectedItem ? '#eef2ff' : '#ffffff',
+                            border: isSelectedItem ? '2px solid #4f46e5' : '1px solid var(--border)',
+                            borderLeft: isSelectedItem ? '4px solid #4f46e5' : '3px solid var(--accent)',
+                            borderRadius: 'var(--radius)',
+                          }}
+                        >
+                          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 6, gap: 8 }}>
+                            <span style={{ fontSize: '0.78rem', fontWeight: 700, color: 'var(--text-primary)' }}>
+                              {hearing.title}
+                            </span>
+                            <div style={{ display: 'flex', alignItems: 'center', gap: 4, flexShrink: 0 }}>
+                              <span style={{ fontSize: '0.64rem', color: 'var(--text-muted)', fontWeight: 600 }}>
+                                {hearing.durationSeconds}s • {transcript.length} chars
+                              </span>
+                              <span className="badge badge-accent" style={{ fontSize: '0.64rem' }}>
+                                {hearing.date}
+                              </span>
+                            </div>
+                          </div>
+                          <div
+                            style={{
+                              background: '#f8fafc',
+                              border: '1px solid var(--border-light)',
+                              borderRadius: 'var(--radius-sm)',
+                              padding: 10,
+                              fontSize: '0.76rem',
+                              lineHeight: 1.6,
+                              color: 'var(--text-secondary)',
+                              whiteSpace: 'pre-wrap',
+                              maxHeight: 220,
+                              overflowY: 'auto',
+                            }}
+                          >
+                            {transcript || '(No transcript available)'}
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
+                )}
+              </div>
+            </div>
+          ) : (
+            <>
+              {/* Scroller Controls Toolbar */}
+              <div
+                style={{
+                  padding: '8px 16px',
+                  borderBottom: '1px solid var(--border-light)',
+                  display: 'flex',
+                  justifyContent: 'space-between',
+                  alignItems: 'center',
+                  background: '#ffffff',
+                }}
+              >
+                <span style={{ fontSize: '0.72rem', fontWeight: 700, color: 'var(--text-secondary)' }}>
+                  Jump to Citation:
+                </span>
+
+                <div style={{ display: 'flex', gap: 4 }}>
+                  {activeCitations.map((_, i) => (
+                    <button
+                      key={i}
+                      type="button"
+                      onClick={() => scrollToCitation(i)}
+                      style={{
+                        width: 26,
+                        height: 26,
+                        borderRadius: 4,
+                        border: '1px solid var(--border)',
+                        background: highlightedIndex === i ? 'var(--accent)' : '#f8fafc',
+                        color: highlightedIndex === i ? '#ffffff' : 'var(--text-secondary)',
+                        fontSize: '0.72rem',
+                        fontWeight: 700,
+                        cursor: 'pointer',
+                      }}
+                    >
+                      [{i + 1}]
+                    </button>
+                  ))}
+                </div>
+
+                <div style={{ display: 'flex', gap: 4 }}>
+                  <button
+                    type="button"
+                    className="btn btn-sm btn-secondary"
+                    disabled={highlightedIndex <= 0}
+                    onClick={() => scrollToCitation(Math.max(0, highlightedIndex - 1))}
+                    style={{ padding: '4px 6px' }}
+                    title="Previous citation"
+                  >
+                    <ChevronUp size={14} />
+                  </button>
+                  <button
+                    type="button"
+                    className="btn btn-sm btn-secondary"
+                    disabled={highlightedIndex >= activeCitations.length - 1}
+                    onClick={() => scrollToCitation(Math.min(activeCitations.length - 1, highlightedIndex + 1))}
+                    style={{ padding: '4px 6px' }}
+                    title="Next citation"
+                  >
+                    <ChevronDown size={14} />
+                  </button>
+                </div>
+              </div>
+
+              {/* Citations Scroll List */}
+              <div
+                style={{
+                  flex: 1,
+                  overflowY: 'auto',
+                  padding: '16px',
+                  display: 'flex',
+                  flexDirection: 'column',
+                  gap: 14,
+                }}
+              >
+                {activeCitations.map((cit, idx) => {
+                  const isSelected = highlightedIndex === idx;
+                  const excerpt = cit.text_excerpt || '';
+                  const score = cit.relevance_score ?? 1.0;
+                  const searchUrl = `https://indiankanoon.org/search/?formInput=${encodeURIComponent(excerpt.slice(0, 70))}`;
+
+                  return (
+                    <div
+                      key={idx}
+                      ref={(el) => {
+                        citationRefs.current[idx] = el;
+                      }}
+                      onClick={() => setHighlightedIndex(idx)}
+                      className="fade-in"
+                      style={{
+                        background: isSelected ? '#eff6ff' : '#ffffff',
+                        border: isSelected ? '2px solid var(--accent)' : '1px solid var(--border)',
+                        borderRadius: 'var(--radius)',
+                        padding: 14,
+                        boxShadow: isSelected ? 'var(--shadow-sm)' : 'none',
+                        cursor: 'pointer',
+                        transition: 'all 0.15s ease',
+                      }}
+                    >
+                      {/* Card Meta */}
+                      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 8 }}>
+                        <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+                          <span
+                            className={isSelected ? 'badge badge-primary' : 'badge badge-info'}
+                            style={{ fontSize: '0.68rem', fontWeight: 800 }}
+                          >
+                            Citation [{idx + 1}]
+                          </span>
+                          <span className="badge badge-accent" style={{ fontSize: '0.65rem' }}>
+                            {cit.source_modality || 'Legal Source'}
+                          </span>
+                        </div>
+
+                        <span style={{ fontSize: '0.68rem', color: 'var(--text-muted)' }}>
+                          Relevance: {(score * 100).toFixed(0)}%
+                        </span>
+                      </div>
+
+                      {/* Excerpt Body with Highlighting */}
+                      <div
+                        style={{
+                          fontSize: '0.8rem',
+                          lineHeight: 1.55,
+                          color: isSelected ? '#0f172a' : 'var(--text-secondary)',
+                          background: isSelected ? '#ffffff' : '#f8fafc',
+                          padding: 10,
+                          borderRadius: 'var(--radius-sm)',
+                          border: '1px solid var(--border-light)',
+                          fontFamily: 'monospace',
+                          whiteSpace: 'pre-wrap',
+                          marginBottom: 10,
+                        }}
+                      >
+                        {excerpt}
+                      </div>
+
+                      {/* Verification & Bare Act Link */}
+                      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+                        <a
+                          href={searchUrl}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          className="btn btn-sm btn-secondary"
+                          style={{ fontSize: '0.7rem', padding: '3px 8px', display: 'flex', alignItems: 'center', gap: 4 }}
+                          onClick={(e) => e.stopPropagation()}
+                        >
+                          <span>Search on Indian Kanoon</span>
+                          <ExternalLink size={11} />
+                        </a>
+
+                        {isSelected && (
+                          <span style={{ fontSize: '0.68rem', color: 'var(--accent)', fontWeight: 700 }}>
+                            ● Active in Context
+                          </span>
+                        )}
+                      </div>
+                    </div>
+                  );
+                })}
+
+                {/* Matter Context Summary in Drawer */}
+                {activeCase && (
+                  <div
+                    style={{
+                      marginTop: 10,
+                      padding: 14,
+                      background: '#f8fafc',
+                      border: '1px dashed var(--border)',
+                      borderRadius: 'var(--radius)',
+                    }}
+                  >
+                    <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 6, marginBottom: 6 }}>
+                      <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+                        <FileText size={14} color="var(--accent)" />
+                        <span style={{ fontSize: '0.75rem', fontWeight: 700, color: 'var(--text-primary)' }}>
+                          Full Case Context ({activeCase.files.length} files, {activeCase.hearings.length} hearings)
+                        </span>
+                      </div>
+                      <button
+                        type="button"
+                        className="btn btn-sm btn-secondary"
+                        onClick={() => openContextDrawerForItem()}
+                        style={{ fontSize: '0.66rem', padding: '2px 8px' }}
+                      >
+                        Inspect All →
+                      </button>
+                    </div>
+                    <pre
+                      style={{
+                        fontSize: '0.72rem',
+                        color: 'var(--text-secondary)',
+                        lineHeight: 1.5,
+                        whiteSpace: 'pre-wrap',
+                        fontFamily: 'inherit',
+                        maxHeight: 140,
+                        overflowY: 'auto',
+                        margin: 0,
+                      }}
+                    >
+                      {activeDocContext || caseContextText || activeCase.description}
+                    </pre>
+                  </div>
+                )}
+              </div>
+            </>
+          )}
         </aside>
       )}
     </div>

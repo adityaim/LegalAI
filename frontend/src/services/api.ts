@@ -10,13 +10,60 @@ import type {
   HealthStatus,
 } from '../types';
 
-const API_BASE = import.meta.env.VITE_API_URL || 'http://localhost:8001';
+export const API_BASE = import.meta.env.VITE_API_URL || 'http://localhost:8001';
+
+const HEAVY_ML_TIMEOUT_MS = 600_000; // Allow first-time TrOCR/Whisper/OCR model load + CPU inference
 
 const api = axios.create({
   baseURL: API_BASE,
   timeout: 120_000,
   validateStatus: (status) => status >= 200 && status < 600, // Do not throw on 503 so health checks return info
 });
+
+/**
+ * Upload a file to an ML extraction endpoint (OCR/HTR/ASR) with an extended timeout
+ * and actionable timeout/network error reporting.
+ */
+async function postMultipartExtraction<T>(
+  endpoint: string,
+  file: File,
+  label: 'OCR' | 'HTR' | 'ASR',
+  timeoutMs = HEAVY_ML_TIMEOUT_MS
+): Promise<T> {
+  const form = new FormData();
+  form.append('file', file);
+
+  try {
+    const response = await api.post<T>(endpoint, form, {
+      headers: { 'Content-Type': 'multipart/form-data' },
+      timeout: timeoutMs,
+    });
+    if (response.status >= 400) {
+      const detail = (response.data as { detail?: string } | undefined)?.detail;
+      throw new Error(detail || `${label} failed with status ${response.status}`);
+    }
+    return response.data;
+  } catch (err: unknown) {
+    if (axios.isAxiosError(err)) {
+      const isTimeout =
+        err.code === 'ECONNABORTED' || err.message.toLowerCase().includes('timeout');
+      if (isTimeout) {
+        const timeoutSecs = Math.round(timeoutMs / 1000);
+        throw new Error(
+          `${label} timed out after ${timeoutSecs}s while processing "${file.name}". First-run model loading or large files on CPU may take longer — ensure the backend at ${API_BASE} is healthy and retry.`
+        );
+      }
+      if (!err.response) {
+        throw new Error(
+          `${label} could not reach the backend at ${API_BASE} (${err.message}). Ensure the API server is running.`
+        );
+      }
+      const detail = (err.response.data as { detail?: string } | undefined)?.detail;
+      throw new Error(detail || `${label} failed: ${err.message}`);
+    }
+    throw err;
+  }
+}
 
 // ─── Health Checks ─────────────────────────────────────────────────────────
 
@@ -53,17 +100,12 @@ export async function processOCR(
   ocrEngine = 'paddle',
   layoutEngine = 'heuristic'
 ): Promise<OCRResult> {
-  const form = new FormData();
-  form.append('file', file);
-  const response = await api.post(
-    `/api/v1/ocr/process?lang=${lang}&ocr_engine=${ocrEngine}&layout_engine=${layoutEngine}`,
-    form,
-    { headers: { 'Content-Type': 'multipart/form-data' } }
-  );
-  if (response.status >= 400) {
-    throw new Error(response.data?.detail || `OCR failed with status ${response.status}`);
-  }
-  return response.data;
+  const params = new URLSearchParams({
+    lang,
+    ocr_engine: ocrEngine,
+    layout_engine: layoutEngine,
+  });
+  return postMultipartExtraction<OCRResult>(`/api/v1/ocr/process?${params}`, file, 'OCR');
 }
 
 // ─── HTR ───────────────────────────────────────────────────────────────────
@@ -75,23 +117,13 @@ export async function processHTR(
   trocrVariant = 'base',
   spellcheck = true
 ): Promise<HTRResult> {
-  const form = new FormData();
-  form.append('file', file);
   const params = new URLSearchParams({
     lang,
     segmenter,
     trocr_variant: trocrVariant,
     spellcheck: String(spellcheck),
   });
-  const response = await api.post(
-    `/api/v1/htr/process?${params}`,
-    form,
-    { headers: { 'Content-Type': 'multipart/form-data' } }
-  );
-  if (response.status >= 400) {
-    throw new Error(response.data?.detail || `HTR failed with status ${response.status}`);
-  }
-  return response.data;
+  return postMultipartExtraction<HTRResult>(`/api/v1/htr/process?${params}`, file, 'HTR');
 }
 
 // ─── ASR ───────────────────────────────────────────────────────────────────
@@ -102,18 +134,8 @@ export async function processASR(
   engine = 'whisper',
   modelSize = 'base'
 ): Promise<ASRResult> {
-  const form = new FormData();
-  form.append('file', file);
   const params = new URLSearchParams({ lang, engine, model_size: modelSize });
-  const response = await api.post(
-    `/api/v1/asr/process?${params}`,
-    form,
-    { headers: { 'Content-Type': 'multipart/form-data' } }
-  );
-  if (response.status >= 400) {
-    throw new Error(response.data?.detail || `ASR failed with status ${response.status}`);
-  }
-  return response.data;
+  return postMultipartExtraction<ASRResult>(`/api/v1/asr/process?${params}`, file, 'ASR');
 }
 
 // ─── Fusion ────────────────────────────────────────────────────────────────
@@ -123,6 +145,8 @@ export async function fuseModalities(body: {
   htr_result?: Record<string, unknown>;
   asr_result?: Record<string, unknown>;
   typed_text?: string;
+  enable_deduplication?: boolean;
+  min_block_chars?: number;
 }): Promise<FusedDocument> {
   const response = await api.post('/api/v1/fusion/fuse', body);
   if (response.status >= 400) {
@@ -135,15 +159,22 @@ export async function fuseModalities(body: {
 
 export async function ragIngest(
   fusedDoc: Record<string, unknown>,
-  collection = 'legal_ai_default'
+  collection = 'legal_ai_default',
+  replaceCollection = false
 ): Promise<{
   document_id: string;
+  collection?: string;
   chunks_stored: number;
   chunk_ids: string[];
 }> {
-  const response = await api.post(`/api/v1/rag/ingest?collection=${encodeURIComponent(collection)}`, {
+  const params = new URLSearchParams({
+    collection,
+    replace_collection: String(replaceCollection),
+  });
+  const response = await api.post(`/api/v1/rag/ingest?${params}`, {
     ...fusedDoc,
     collection,
+    replace_collection: replaceCollection,
   });
   if (response.status >= 400) {
     throw new Error(response.data?.detail || `RAG ingest failed with status ${response.status}`);
@@ -181,6 +212,7 @@ export async function llmReason(body: {
   retrieval_context?: string;
   language?: string;
   detected_intent?: string;
+  max_tokens?: number;
 }): Promise<LegalAnswer> {
   const response = await api.post('/api/v1/llm/reason', body);
   if (response.status >= 400) {

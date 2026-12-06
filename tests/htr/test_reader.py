@@ -263,3 +263,39 @@ class TestSupportedFormats:
             assert isinstance(result, HTRResult)
         finally:
             path.unlink(missing_ok=True)
+
+
+class TestOptimizationAndBatching:
+    def test_oversized_image_downscaled_and_processed(self):
+        img = np.full((2600, 2600, 3), 255, dtype=np.uint8)
+        cfg = ReaderConfig(
+            language="en",
+            segmenter_engine="heuristic",
+            enable_spellcheck=False,
+            max_image_dim=1200,
+        )
+        reader = HandwritingReader(config=cfg, engine=MockHTREngine())
+        result = reader.process(img)
+        assert isinstance(result, HTRResult)
+
+    def test_recognize_batch_called_for_regions(self):
+        path = _stroked_png()
+        try:
+            mock = MockHTREngine(text="witness signed")
+            result = make_reader(engine=mock).process(path)
+            if result.regions:
+                assert mock.call_count == len(result.regions)
+                assert "witness signed" in result.full_text
+        finally:
+            path.unlink(missing_ok=True)
+
+    def test_trocr_device_auto_and_batch_fallback_safe(self):
+        from modules.htr.engines.trocr_engine import TrOCREngine
+        eng = TrOCREngine(device="auto")
+        assert eng._device in {"cpu", "cuda"}
+        # Unavailable model returns empty RegionRecognition list cleanly
+        eng._available = False
+        crops = [np.zeros((32, 64, 3), dtype=np.uint8), np.zeros((32, 64, 3), dtype=np.uint8)]
+        out = eng.recognize_batch(crops, lang="en")
+        assert len(out) == 2
+        assert all(r.is_empty() and r.confidence == 0.0 for r in out)

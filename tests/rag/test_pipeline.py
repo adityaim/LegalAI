@@ -213,3 +213,47 @@ class TestEndToEnd:
         p_small.ingest(doc_s)
         p_large.ingest(doc_l)
         assert p_small.collection_size() >= p_large.collection_size()
+
+    def test_replace_collection_via_router_ingest(self):
+        """Re-ingesting with replace_collection=True replaces stale chunks."""
+        import asyncio
+        from api.rag_router import ingest, _get_pipeline
+
+        pipeline = _get_pipeline()
+        coll = "test_replace_case_coll"
+        pipeline.clear(coll)
+
+        doc1 = {
+            "document_id": "doc-1",
+            "source_ids": [],
+            "modalities": [{"source": "OCR", "text": "Old stale document text.", "language": "en", "word_count": 4, "has_review_flags": False}],
+            "fused_text": "[OCR-DOCUMENT]\nOld stale document text.\n[/OCR-DOCUMENT]",
+            "primary_language": "en",
+            "detected_intent": "narration",
+            "review_flags": [],
+            "total_word_count": 4,
+            "processing_time_s": 0.01,
+            "collection": coll,
+            "replace_collection": True,
+        }
+        doc2 = {
+            "document_id": "doc-2",
+            "source_ids": [],
+            "modalities": [{"source": "ASR", "text": "Fresh hearing transcript text.", "language": "en", "word_count": 4, "has_review_flags": False}],
+            "fused_text": "[ASR-VOICE]\nFresh hearing transcript text.\n[/ASR-VOICE]",
+            "primary_language": "en",
+            "detected_intent": "narration",
+            "review_flags": [],
+            "total_word_count": 4,
+            "processing_time_s": 0.01,
+            "collection": coll,
+            "replace_collection": True,
+        }
+
+        asyncio.run(ingest(doc1))
+        asyncio.run(ingest(doc2))
+        res = pipeline.query("transcript", top_k=10, collection=coll)
+        texts = " ".join(c.text for c in res.chunks)
+        assert "Fresh hearing transcript text." in texts
+        assert "Old stale document text." not in texts
+        pipeline.clear(coll)

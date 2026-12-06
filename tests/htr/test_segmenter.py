@@ -180,6 +180,32 @@ class TestHeuristicSegmenter:
         kept = self.seg._nms([r1, r2])
         assert len(kept) == 2
 
+    def test_merge_line_regions_combines_same_line_words(self):
+        w1 = HandwrittenRegion(x0=20, y0=100, x1=90, y1=140, hw_score=0.7)
+        w2 = HandwrittenRegion(x0=105, y0=102, x1=180, y1=142, hw_score=0.8)
+        line2 = HandwrittenRegion(x0=20, y0=220, x1=150, y1=260, hw_score=0.75)
+        merged = self.seg._merge_line_regions([w1, w2, line2], page_w=800, page_h=600)
+        assert len(merged) == 2
+        assert merged[0].x0 == 20 and merged[0].x1 == 180
+        assert merged[1].y0 == 220
+
+    def test_max_regions_cap_respected(self):
+        img = white_image(800, 800)
+        # Draw 10 separate horizontal lines far apart vertically so they don't merge
+        for i in range(10):
+            y = 40 + i * 75
+            pts = np.array([[40, y], [120, y - 5], [200, y + 5], [280, y]], dtype=np.int32)
+            cv2.polylines(img, [pts], False, (10, 10, 10), thickness=4)
+        cfg = SegmenterConfig(
+            engine="heuristic",
+            min_region_area=200,
+            hw_score_threshold=0.05,
+            merge_line_regions=False,
+            max_regions=3,
+        )
+        regions = HeuristicSegmenter(cfg).detect(img)
+        assert len(regions) <= 3
+
 
 # ─── HandwritingSegmenter unified interface ───────────────────────────────────
 

@@ -83,7 +83,7 @@ class ProcessorConfig:
     """Configuration for TextFusionProcessor."""
     enable_deduplication: bool = True
     dedup_threshold: float = 0.85      # Jaccard similarity threshold
-    min_block_chars: int = 3           # blocks shorter than this are dropped
+    min_block_chars: int = 1           # preserve short valid blocks; drop only empty
     include_review_markers: bool = True # keep [REVIEW]…[/REVIEW] in fused_text
 
 
@@ -161,13 +161,13 @@ class TextFusionProcessor:
 
         if htr is not None:
             source_ids.append(getattr(htr, "document_id", ""))
-            raw_text = htr.to_fusion_text() if hasattr(htr, "to_fusion_text") else (htr.full_text or "")
+            raw_text = (htr.to_fusion_text() if hasattr(htr, "to_fusion_text") else "") or (getattr(htr, "full_text", "") or "")
             lang = getattr(htr, "language", "en")
             raw_blocks.append(("HTR", raw_text, lang))
 
         if asr is not None:
             source_ids.append(getattr(asr, "document_id", ""))
-            raw_text = asr.to_fusion_text() if hasattr(asr, "to_fusion_text") else (asr.transcript or "")
+            raw_text = (asr.to_fusion_text() if hasattr(asr, "to_fusion_text") else "") or (getattr(asr, "transcript", "") or "")
             lang = getattr(asr, "language", "en")
             raw_blocks.append(("ASR", raw_text, lang))
 

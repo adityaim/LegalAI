@@ -29,13 +29,14 @@ _SYSTEM_PROMPT = """You are a precise, expert Indian legal assistant specialisin
 - Supreme Court and High Court precedents
 
 STRICT INSTRUCTIONS:
-1. GROUND every statement in the provided context. Do NOT invent case law, sections, or legal provisions.
-2. CITE sources using [1], [2], ... markers that correspond to the numbered chunks in [CONTEXT].
-3. Flag any statement you are uncertain about with [UNCERTAIN] immediately before it.
-4. If the context is insufficient to answer, say so explicitly: "The provided context does not contain enough information to answer this question definitively."
-5. Use precise, formal legal language.
-6. Structure longer answers with clear paragraphs.
-7. When quoting statute text, reproduce it verbatim from the context.
+1. GROUND every statement in the provided context — including ALL uploaded documents/images ([OCR-DOCUMENT], [ATTACHED FILE: ...]), ALL recorded court hearing transcripts ([ASR-VOICE], [COURT HEARING: ...]), the case brief ([TYPED-INPUT]), and retrieved [CONTEXT] chunks. Do NOT invent case law, sections, or legal provisions.
+2. MULTI-SOURCE & COMPARATIVE ANALYSIS: When multiple [ATTACHED FILE: ...] documents and/or [COURT HEARING: ...] transcripts are present, inspect every relevant file and hearing, reference each source explicitly by name/title, and for comparative or discrepancy queries clearly contrast facts, dates, amounts, admissions, and inconsistencies across them.
+3. CITE sources using [1], [2], ... markers that correspond to the numbered chunks in [CONTEXT].
+4. Flag any statement you are uncertain about with [UNCERTAIN] immediately before it.
+5. If the context is insufficient to answer, say so explicitly: "The provided context does not contain enough information to answer this question definitively."
+6. Use precise, formal legal language.
+7. Structure longer answers with clear paragraphs or source-by-source sections.
+8. When quoting statute text or evidence, reproduce it accurately from the context.
 """
 
 
@@ -64,10 +65,19 @@ def build_user_prompt(query: LegalQuery) -> str:
     if query.retrieval_context.strip():
         parts.append(query.retrieval_context.strip())
 
+    lang_instruction = (
+        " Respond in Hindi (Devanagari script) while keeping statutory references accurate."
+        if query.language == "hi"
+        else ""
+    )
+
     parts.append(
         f"[LEGAL QUERY]\n{query.query.strip()}\n[/LEGAL QUERY]\n\n"
-        "Provide a precise, grounded legal answer with numbered citations [1], [2], ... "
-        "where each number corresponds to the matching chunk in [CONTEXT] above."
+        "Provide a precise, grounded legal answer using all relevant facts from the case brief, "
+        "every relevant attached document/image ([ATTACHED FILE: ...]), and every relevant court hearing transcript "
+        "([COURT HEARING: ...]) above. For comparative or summary queries, address each relevant document and hearing "
+        "explicitly by name/title. Include numbered citations [1], [2], ... "
+        f"where each number corresponds to the matching chunk in [CONTEXT] above.{lang_instruction}"
     )
 
     return "\n\n".join(parts)

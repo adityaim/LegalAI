@@ -108,7 +108,29 @@ class TestSentenceAwareChunker:
         chunks = self.make_chunker(chunk_size=10, min_chunk=2).chunk(
             multi_rag, multi_fused, "doc-multi"
         )
-        assert len(chunks) >= 1
-        # Modalities should be strings
-        for c in chunks:
-            assert isinstance(c.source_modality, str)
+        assert len(chunks) >= 2
+        modalities = {c.source_modality for c in chunks}
+        assert "OCR" in modalities
+        assert "ASR" in modalities
+
+    def test_multifile_and_multihearing_subblocks_split_cleanly(self):
+        fused = (
+            "[OCR-DOCUMENT]\n"
+            "[ATTACHED FILE: notice.pdf]\nContent:\nDemand notice sent.\n[/ATTACHED FILE]\n\n"
+            "[ATTACHED FILE: memo.png]\nContent:\nCheque dishonoured.\n[/ATTACHED FILE]\n"
+            "[/OCR-DOCUMENT]\n\n"
+            "[ASR-VOICE]\n"
+            "[COURT HEARING: Hearing 1 (2025-01-10)]\nTranscript:\nCounsel argued.\n[/COURT HEARING]\n"
+            "[/ASR-VOICE]"
+        )
+        rag = (
+            "[ATTACHED FILE: notice.pdf]\nContent:\nDemand notice sent.\n[/ATTACHED FILE]\n\n"
+            "[ATTACHED FILE: memo.png]\nContent:\nCheque dishonoured.\n[/ATTACHED FILE]\n\n"
+            "[COURT HEARING: Hearing 1 (2025-01-10)]\nTranscript:\nCounsel argued.\n[/COURT HEARING]"
+        )
+        chunks = self.make_chunker(chunk_size=512, min_chunk=1).chunk(rag, fused, "doc-sub")
+        assert len(chunks) == 3
+        assert [c.source_modality for c in chunks] == ["OCR", "OCR", "ASR"]
+        assert "notice.pdf" in chunks[0].text
+        assert "memo.png" in chunks[1].text
+        assert "Hearing 1" in chunks[2].text

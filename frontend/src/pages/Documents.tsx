@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useState, useEffect } from 'react';
 import { useCase } from '../services/CaseContext';
 import type { GeneralDocument } from '../types';
 import {
@@ -8,16 +8,16 @@ import {
   Plus,
   Trash2,
   Edit3,
-  ExternalLink,
   Scale,
   FolderOpen,
-  Layers,
   CheckCircle2,
-  Calendar,
-  Globe,
   Tag,
   Copy,
   Check,
+  Mic,
+  ChevronDown,
+  ChevronUp,
+  AlertTriangle,
 } from 'lucide-react';
 
 export default function Documents() {
@@ -49,10 +49,19 @@ export default function Documents() {
   const [modalFullText, setModalFullText] = useState('');
   const [modalCitations, setModalCitations] = useState('');
 
-  // Editing Case File text modal
+  // Editing Case File text modal & expansion state
   const [editingFileId, setEditingFileId] = useState<string | null>(null);
   const [editFileText, setEditFileText] = useState('');
+  const [expandedFileIds, setExpandedFileIds] = useState<Record<string, boolean>>({});
   const [copiedId, setCopiedId] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (activeCase?.id) {
+      setSelectedCaseId(activeCase.id);
+    } else if (!cases.some((c) => c.id === selectedCaseId)) {
+      setSelectedCaseId(cases[0]?.id || '');
+    }
+  }, [activeCase?.id, cases, selectedCaseId]);
 
   const currentCase = cases.find((c) => c.id === selectedCaseId) || activeCase || cases[0];
 
@@ -262,7 +271,7 @@ export default function Documents() {
           </div>
 
           {/* Files List */}
-          {currentCase?.files.length === 0 ? (
+          {!currentCase || currentCase.files.length === 0 ? (
             <div
               className="card"
               style={{
@@ -283,13 +292,18 @@ export default function Documents() {
             </div>
           ) : (
             <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(360px, 1fr))', gap: 16 }}>
-              {currentCase?.files.map((file) => (
+              {currentCase.files.map((file) => {
+                const hasText = Boolean(file.extractedText?.trim());
+                const isExpanded = Boolean(expandedFileIds[file.id]);
+                const trimmedText = file.extractedText?.trim() || '';
+
+                return (
                 <div
                   key={file.id}
                   className="card fade-in"
                   style={{
                     background: '#ffffff',
-                    border: '1px solid var(--border)',
+                    border: `1px solid ${hasText ? 'var(--border)' : '#fcd34d'}`,
                     borderRadius: 'var(--radius)',
                     padding: 18,
                     display: 'flex',
@@ -298,22 +312,27 @@ export default function Documents() {
                   }}
                 >
                   <div>
-                    <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', marginBottom: 10 }}>
-                      <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
+                    <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', marginBottom: 10, gap: 8 }}>
+                      <div style={{ display: 'flex', alignItems: 'center', gap: 10, minWidth: 0 }}>
                         <div
                           style={{
                             width: 34,
                             height: 34,
                             borderRadius: 'var(--radius-sm)',
-                            background: '#eff6ff',
+                            background: file.type === 'audio' ? '#f3e8ff' : '#eff6ff',
                             display: 'flex',
                             alignItems: 'center',
                             justifyContent: 'center',
+                            flexShrink: 0,
                           }}
                         >
-                          <FileText size={18} color="var(--accent)" />
+                          {file.type === 'audio' ? (
+                            <Mic size={18} color="#9333ea" />
+                          ) : (
+                            <FileText size={18} color="var(--accent)" />
+                          )}
                         </div>
-                        <div>
+                        <div style={{ minWidth: 0 }}>
                           <h4
                             style={{
                               fontSize: '0.88rem',
@@ -330,12 +349,23 @@ export default function Documents() {
                         </div>
                       </div>
 
-                      <span className="badge badge-info" style={{ fontSize: '0.68rem', textTransform: 'uppercase' }}>
-                        {file.type}
-                      </span>
+                      <div style={{ display: 'flex', flexDirection: 'column', alignItems: 'flex-end', gap: 4, flexShrink: 0 }}>
+                        <span className="badge badge-info" style={{ fontSize: '0.68rem', textTransform: 'uppercase' }}>
+                          {file.type}
+                        </span>
+                        {hasText ? (
+                          <span className="badge badge-success" style={{ fontSize: '0.62rem', display: 'inline-flex', alignItems: 'center', gap: 3 }}>
+                            <CheckCircle2 size={10} /> {trimmedText.length} chars
+                          </span>
+                        ) : (
+                          <span className="badge badge-warning" style={{ fontSize: '0.62rem', display: 'inline-flex', alignItems: 'center', gap: 3 }}>
+                            <AlertTriangle size={10} /> No text
+                          </span>
+                        )}
+                      </div>
                     </div>
 
-                    {/* Extracted Text Preview */}
+                    {/* Extracted Text Preview / Full Viewer */}
                     <div
                       style={{
                         background: '#f8fafc',
@@ -343,16 +373,44 @@ export default function Documents() {
                         borderRadius: 'var(--radius-sm)',
                         padding: '10px 12px',
                         fontSize: '0.78rem',
-                        color: 'var(--text-secondary)',
-                        maxHeight: 120,
+                        color: hasText ? 'var(--text-secondary)' : '#92400e',
+                        maxHeight: isExpanded ? 460 : 120,
                         overflowY: 'auto',
                         fontFamily: 'monospace',
                         whiteSpace: 'pre-wrap',
-                        marginBottom: 12,
+                        marginBottom: 8,
+                        lineHeight: 1.55,
                       }}
                     >
-                      {file.extractedText || '(No OCR/HTR text extracted)'}
+                      {hasText
+                        ? file.extractedText
+                        : file.type === 'audio'
+                          ? '(No ASR transcript extracted)'
+                          : '(No OCR/HTR text extracted)'}
                     </div>
+                    {trimmedText.length > 180 && (
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setExpandedFileIds((prev) => ({ ...prev, [file.id]: !isExpanded }))
+                        }
+                        style={{
+                          display: 'inline-flex',
+                          alignItems: 'center',
+                          gap: 4,
+                          background: 'none',
+                          border: 'none',
+                          color: 'var(--accent)',
+                          fontSize: '0.74rem',
+                          fontWeight: 700,
+                          cursor: 'pointer',
+                          padding: '0 0 10px',
+                        }}
+                      >
+                        {isExpanded ? <ChevronUp size={13} /> : <ChevronDown size={13} />}
+                        <span>{isExpanded ? 'Collapse Text' : 'Expand Full Text'}</span>
+                      </button>
+                    )}
                   </div>
 
                   {/* Actions */}
@@ -403,7 +461,8 @@ export default function Documents() {
                     </div>
                   </div>
                 </div>
-              ))}
+                );
+              })}
             </div>
           )}
         </div>

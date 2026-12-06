@@ -94,3 +94,9 @@ class TestBuildUserPrompt:
         q = self.make_query(retrieval_context="[CONTEXT]\n[1] source=OCR score=0.9\ntext\n[/CONTEXT]")
         p = build_user_prompt(q)
         assert "[1]" in p or "citation" in p.lower()
+
+    def test_comparative_multi_source_instructions_present(self):
+        sys_p = build_system_prompt()
+        assert "[ATTACHED FILE: ...]" in sys_p
+        assert "[COURT HEARING: ...]" in sys_p
+        assert "comparative" in sys_p.lower()

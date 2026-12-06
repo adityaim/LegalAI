@@ -5,7 +5,12 @@ interface CaseContextType {
   cases: LegalCase[];
   activeCase: LegalCase | null;
   setActiveCaseId: (id: string | null) => void;
-  createCase: (newCase: Omit<LegalCase, 'id' | 'createdDate' | 'files' | 'hearings'>) => LegalCase;
+  createCase: (
+    newCase: Omit<LegalCase, 'id' | 'createdDate' | 'files' | 'hearings'> & {
+      files?: CaseFile[];
+      hearings?: CaseHearing[];
+    }
+  ) => LegalCase;
   updateCase: (id: string, updates: Partial<LegalCase>) => void;
   deleteCase: (id: string) => void;
   addFileToCase: (caseId: string, file: CaseFile) => void;
@@ -208,14 +213,82 @@ Arbitration Clause 24 invoked. Section 9 Interim measures already granted by Del
   },
 ];
 
+const CASES_STORAGE_KEY = 'legalai_cases_v2';
+const ACTIVE_CASE_STORAGE_KEY = 'legalai_active_case_id_v1';
+
 const CaseContext = createContext<CaseContextType | undefined>(undefined);
+
+/**
+ * Remove legacy auto-embedded [ATTACHED FILE: ...] and [COURT HEARING ...] blocks
+ * from contextText so files and hearings remain the single source of truth.
+ */
+export function stripLegacyContextAttachments(text: string): string {
+  if (!text) return '';
+  return text
+    .replace(/\n*\[CASE EVIDENTIARY DOCUMENTS & UPLOADED FILES\][\s\S]*?\[\/CASE EVIDENTIARY DOCUMENTS & UPLOADED FILES\]/gi, '')
+    .replace(/\n*\[HEARING TRANSCRIPTS\][\s\S]*?\[\/HEARING TRANSCRIPTS\]/gi, '')
+    .replace(/\n*\[ATTACHED FILE:[\s\S]*?\[\/ATTACHED FILE\]/gi, '')
+    .replace(/\n*\[COURT HEARING(?: TRANSCRIPT)?:[\s\S]*?\[\/COURT HEARING(?: TRANSCRIPT)?\]/gi, '')
+    .replace(/\n{3,}/g, '\n\n')
+    .trim();
+}
+
+/**
+ * Build the complete, up-to-date case context string from the case brief,
+ * all attached files' extracted text, and all recorded hearing transcripts.
+ */
+export function buildCaseContextText(legalCase: LegalCase): string {
+  const sections: string[] = [];
+  const cleanBrief = stripLegacyContextAttachments(legalCase.contextText || '');
+
+  if (cleanBrief) {
+    sections.push(cleanBrief);
+  } else {
+    sections.push(
+      `[CASE: ${legalCase.title}]\nDocket: ${legalCase.caseNumber}\nClient: ${legalCase.clientName}\nCourt: ${legalCase.court}\nDescription: ${legalCase.description}`
+    );
+  }
+
+  if (legalCase.files && legalCase.files.length > 0) {
+    const filesBlock = legalCase.files
+      .map((f) => {
+        const content = f.extractedText?.trim() || `File attached: ${f.name} (${f.type})`;
+        return `[ATTACHED FILE: ${f.name}]\nDocument Type: ${f.type}\nContent:\n${content}\n[/ATTACHED FILE]`;
+      })
+      .join('\n\n');
+    sections.push(
+      `[CASE EVIDENTIARY DOCUMENTS & UPLOADED FILES]\n${filesBlock}\n[/CASE EVIDENTIARY DOCUMENTS & UPLOADED FILES]`
+    );
+  }
+
+  if (legalCase.hearings && legalCase.hearings.length > 0) {
+    const hearingsBlock = legalCase.hearings
+      .map(
+        (h) =>
+          `[COURT HEARING: ${h.title} (${h.date})]\nDuration: ${h.durationSeconds}s\nTranscript:\n${h.transcript?.trim() || 'No speech captured during hearing.'}\n[/COURT HEARING]`
+      )
+      .join('\n\n');
+    sections.push(`[HEARING TRANSCRIPTS]\n${hearingsBlock}\n[/HEARING TRANSCRIPTS]`);
+  }
+
+  return sections.join('\n\n');
+}
 
 export function CaseProvider({ children }: { children: React.ReactNode }) {
   const [cases, setCases] = useState<LegalCase[]>(() => {
-    const saved = localStorage.getItem('legalai_cases_v2');
+    const saved = localStorage.getItem(CASES_STORAGE_KEY);
     if (saved) {
       try {
-        return JSON.parse(saved);
+        const parsed = JSON.parse(saved) as LegalCase[];
+        if (Array.isArray(parsed)) {
+          return parsed.map((c) => ({
+            ...c,
+            citations: Array.isArray(c.citations) ? c.citations : [],
+            files: Array.isArray(c.files) ? c.files : [],
+            hearings: Array.isArray(c.hearings) ? c.hearings : [],
+            contextText: stripLegacyContextAttachments(c.contextText || ''),
+          }));
+        }
       } catch {
         // fallback
       }
@@ -223,21 +296,49 @@ export function CaseProvider({ children }: { children: React.ReactNode }) {
     return DEFAULT_CASES;
   });
 
-  const [activeCaseId, setActiveCaseId] = useState<string | null>(cases[0]?.id || null);
+  const [activeCaseId, setActiveCaseId] = useState<string | null>(() => {
+    const saved = localStorage.getItem(ACTIVE_CASE_STORAGE_KEY);
+    if (saved === null) {
+      return cases[0]?.id || null;
+    }
+    if (saved === '') {
+      return null;
+    }
+    return cases.some((c) => c.id === saved) ? saved : cases[0]?.id || null;
+  });
 
   useEffect(() => {
-    localStorage.setItem('legalai_cases_v2', JSON.stringify(cases));
+    try {
+      localStorage.setItem(CASES_STORAGE_KEY, JSON.stringify(cases));
+    } catch {
+      // Ignore storage quota errors so in-memory state stays usable
+    }
   }, [cases]);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem(ACTIVE_CASE_STORAGE_KEY, activeCaseId ?? '');
+    } catch {
+      // Ignore storage quota errors
+    }
+  }, [activeCaseId]);
 
   const activeCase = cases.find((c) => c.id === activeCaseId) || null;
 
-  const createCase = (newCaseData: Omit<LegalCase, 'id' | 'createdDate' | 'files' | 'hearings'>): LegalCase => {
+  const createCase = (
+    newCaseData: Omit<LegalCase, 'id' | 'createdDate' | 'files' | 'hearings'> & {
+      files?: CaseFile[];
+      hearings?: CaseHearing[];
+    }
+  ): LegalCase => {
     const newCase: LegalCase = {
       ...newCaseData,
-      id: `case-${Date.now()}`,
+      contextText: stripLegacyContextAttachments(newCaseData.contextText || ''),
+      id: `case-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
       createdDate: new Date().toISOString().split('T')[0],
-      files: [],
-      hearings: [],
+      citations: Array.isArray(newCaseData.citations) ? newCaseData.citations : [],
+      files: Array.isArray(newCaseData.files) ? newCaseData.files : [],
+      hearings: Array.isArray(newCaseData.hearings) ? newCaseData.hearings : [],
     };
     setCases((prev) => [newCase, ...prev]);
     setActiveCaseId(newCase.id);
@@ -246,14 +347,27 @@ export function CaseProvider({ children }: { children: React.ReactNode }) {
 
   const updateCase = (id: string, updates: Partial<LegalCase>) => {
     setCases((prev) =>
-      prev.map((c) => (c.id === id ? { ...c, ...updates } : c))
+      prev.map((c) => {
+        if (c.id !== id) return c;
+        const nextUpdates: Partial<LegalCase> = { ...updates };
+        if (typeof nextUpdates.contextText === 'string') {
+          nextUpdates.contextText = stripLegacyContextAttachments(nextUpdates.contextText);
+        }
+        return {
+          ...c,
+          ...nextUpdates,
+          files: Array.isArray(nextUpdates.files) ? nextUpdates.files : c.files || [],
+          hearings: Array.isArray(nextUpdates.hearings) ? nextUpdates.hearings : c.hearings || [],
+        };
+      })
     );
   };
 
   const deleteCase = (id: string) => {
-    setCases((prev) => prev.filter((c) => c.id !== id));
+    const remaining = cases.filter((c) => c.id !== id);
+    setCases(remaining);
     if (activeCaseId === id) {
-      setActiveCaseId(cases.find((c) => c.id !== id)?.id || null);
+      setActiveCaseId(remaining[0]?.id || null);
     }
   };
 
@@ -261,12 +375,12 @@ export function CaseProvider({ children }: { children: React.ReactNode }) {
     setCases((prev) =>
       prev.map((c) => {
         if (c.id !== caseId) return c;
-        const updatedFiles = [file, ...c.files];
-        const newContextText = `${c.contextText}\n\n[ATTACHED FILE: ${file.name}]\n${file.extractedText || ''}\n[/ATTACHED FILE]`;
+        const existingFiles = Array.isArray(c.files) ? c.files : [];
+        const updatedFiles = [file, ...existingFiles.filter((f) => f.id !== file.id)];
         return {
           ...c,
+          contextText: stripLegacyContextAttachments(c.contextText || ''),
           files: updatedFiles,
-          contextText: newContextText,
         };
       })
     );
@@ -276,7 +390,11 @@ export function CaseProvider({ children }: { children: React.ReactNode }) {
     setCases((prev) =>
       prev.map((c) => {
         if (c.id !== caseId) return c;
-        return { ...c, files: c.files.filter((f) => f.id !== fileId) };
+        return {
+          ...c,
+          contextText: stripLegacyContextAttachments(c.contextText || ''),
+          files: (c.files || []).filter((f) => f.id !== fileId),
+        };
       })
     );
   };
@@ -285,12 +403,12 @@ export function CaseProvider({ children }: { children: React.ReactNode }) {
     setCases((prev) =>
       prev.map((c) => {
         if (c.id !== caseId) return c;
-        const updatedHearings = [hearing, ...c.hearings];
-        const newContextText = `${c.contextText}\n\n[COURT HEARING TRANSCRIPT: ${hearing.title} (${hearing.date})]\n${hearing.transcript}\n[/COURT HEARING TRANSCRIPT]`;
+        const existingHearings = Array.isArray(c.hearings) ? c.hearings : [];
+        const updatedHearings = [hearing, ...existingHearings.filter((h) => h.id !== hearing.id)];
         return {
           ...c,
+          contextText: stripLegacyContextAttachments(c.contextText || ''),
           hearings: updatedHearings,
-          contextText: newContextText,
         };
       })
     );
@@ -300,7 +418,11 @@ export function CaseProvider({ children }: { children: React.ReactNode }) {
     setCases((prev) =>
       prev.map((c) => {
         if (c.id !== caseId) return c;
-        return { ...c, hearings: c.hearings.filter((h) => h.id !== hearingId) };
+        return {
+          ...c,
+          contextText: stripLegacyContextAttachments(c.contextText || ''),
+          hearings: (c.hearings || []).filter((h) => h.id !== hearingId),
+        };
       })
     );
   };
@@ -345,9 +467,10 @@ export function CaseProvider({ children }: { children: React.ReactNode }) {
     setCases((prev) =>
       prev.map((c) => {
         if (c.id !== caseId) return c;
-        const updatedFiles = c.files.map((f) => (f.id === fileId ? { ...f, ...updates } : f));
+        const updatedFiles = (c.files || []).map((f) => (f.id === fileId ? { ...f, ...updates } : f));
         return {
           ...c,
+          contextText: stripLegacyContextAttachments(c.contextText || ''),
           files: updatedFiles,
         };
       })

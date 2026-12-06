@@ -111,6 +111,12 @@ class SegmenterConfig:
     # NMS IoU threshold — boxes overlapping more than this are merged
     nms_iou_threshold: float = 0.3
 
+    # Merge horizontally adjacent fragments on the same handwritten line
+    merge_line_regions: bool = True
+
+    # Maximum regions returned per page (caps CPU inference time)
+    max_regions: int = 20
+
     # YOLOv8: path to fine-tuned .pt model file
     yolov8_model_path: str = ""
     yolov8_confidence: float = 0.4
@@ -175,6 +181,18 @@ class HeuristicSegmenter:
 
         # Step 4: NMS
         regions = self._nms(candidates)
+
+        # Step 4b: Merge horizontally adjacent fragments on the same line
+        if self.config.merge_line_regions and len(regions) > 1:
+            regions = self._merge_line_regions(regions, page_w=w, page_h=h)
+
+        # Step 4c: Cap excessive regions so CPU inference stays bounded
+        if self.config.max_regions > 0 and len(regions) > self.config.max_regions:
+            regions = sorted(
+                regions,
+                key=lambda r: r.area * (0.5 + r.hw_score),
+                reverse=True,
+            )[: self.config.max_regions]
 
         # Step 5: Reading order (top-to-bottom, left-to-right)
         regions.sort(key=lambda r: (r.y0 // 60, r.x0))
@@ -266,6 +284,52 @@ class HeuristicSegmenter:
                 kept.append(candidate)
 
         return kept
+
+    def _merge_line_regions(
+        self,
+        regions: list[HandwrittenRegion],
+        page_w: int,
+        page_h: int,
+    ) -> list[HandwrittenRegion]:
+        """Merge horizontally adjacent word/stroke boxes on the same line into line crops."""
+        ordered = sorted(regions, key=lambda r: (r.y0, r.x0))
+        merged: list[HandwrittenRegion] = []
+        max_gap = max(40, int(page_w * 0.04))
+
+        for reg in ordered:
+            placed = False
+            for idx, cur in enumerate(merged):
+                # Check vertical overlap or close vertical center
+                v_inter = max(0, min(cur.y1, reg.y1) - max(cur.y0, reg.y0))
+                min_h = max(1, min(cur.height, reg.height))
+                cy_diff = abs(((cur.y0 + cur.y1) / 2.0) - ((reg.y0 + reg.y1) / 2.0))
+                same_line = (v_inter / min_h >= 0.35) or (cy_diff <= max(cur.height, reg.height) * 0.45)
+
+                if not same_line:
+                    continue
+
+                # Check horizontal gap
+                h_gap = max(0, max(reg.x0 - cur.x1, cur.x0 - reg.x1))
+                if h_gap <= max_gap:
+                    nx0 = min(cur.x0, reg.x0)
+                    ny0 = min(cur.y0, reg.y0)
+                    nx1 = max(cur.x1, reg.x1)
+                    ny1 = max(cur.y1, reg.y1)
+                    merged[idx] = HandwrittenRegion(
+                        x0=nx0,
+                        y0=ny0,
+                        x1=nx1,
+                        y1=ny1,
+                        hw_type=self._classify(nx0, ny0, nx1, ny1, page_w, page_h),
+                        hw_score=max(cur.hw_score, reg.hw_score),
+                    )
+                    placed = True
+                    break
+
+            if not placed:
+                merged.append(reg)
+
+        return merged
 
     @staticmethod
     def _to_gray(image: np.ndarray) -> np.ndarray:
